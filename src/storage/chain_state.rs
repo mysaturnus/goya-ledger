@@ -221,6 +221,15 @@ mod tests {
                 },
             )
             .unwrap();
+        store
+            .write_genesis_epoch(&crate::consensus::epochs::Epoch {
+                activation_height: 0,
+                validator_ids: vec!["v0".to_string()],
+                vote_keys: [("v0".to_string(), "aa".to_string())].into(),
+                attester_keys: [("v0".to_string(), "bb".to_string())].into(),
+                block_signers: ["aa".to_string()].into(),
+            })
+            .unwrap();
         assert_eq!(store.chain_state_digest().unwrap(), sealed);
         store.write_identity(&orphan_identity()).unwrap();
         assert_ne!(store.chain_state_digest().unwrap(), sealed);

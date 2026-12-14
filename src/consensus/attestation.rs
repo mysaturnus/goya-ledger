@@ -4,6 +4,7 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
+use crate::consensus::epochs::EpochSchedule;
 use crate::identity::signing::{SigningProvider, SlhDsaSigningProvider};
 use crate::mining::block_hash_with;
 use crate::storage::errors::StorageError;
@@ -16,7 +17,7 @@ const MAX_AWAITING_PER_ATTESTER: usize = 256;
 pub struct BlockAttestor {
     pub validator_id: String,
     pub signer: SlhDsaSigningProvider,
-    pub attester_keys: HashMap<String, String>,
+    pub schedule: Arc<EpochSchedule>,
     pub store: Arc<dyn BlockStore>,
     pub awaiting_blocks: Mutex<BTreeSet<BlockAttestation>>,
     pub sealing: Mutex<()>,
@@ -68,7 +69,7 @@ impl BlockAttestor {
     pub fn own_seals_to_resend(&self) -> Vec<BlockAttestation> {
         self.sealed_heights()
             .filter_map(|height| match self.store.block_attestations(height) {
-                Ok(attestations) if attestations.len() < self.attester_keys.len() => attestations
+                Ok(attestations) if attestations.len() < self.attesters_at(height) => attestations
                     .into_iter()
                     .find(|a| a.validator_id == self.validator_id),
                 Ok(_) => None,
@@ -131,8 +132,19 @@ impl BlockAttestor {
             .map_err(|e| format!("reading attestations of block {height}: {e}"))
     }
 
+    pub fn other_attesters(&self) -> usize {
+        let next_height = self.store.get_latest_height().map_or(0, |tip| tip + 1);
+        self.attesters_at(next_height).saturating_sub(1)
+    }
+
+    fn attesters_at(&self, height: u64) -> usize {
+        self.schedule.anchors_at(height).attester_keys.len()
+    }
+
     pub fn accept(&self, attestation: &BlockAttestation) -> Result<(), String> {
         let public_key = self
+            .schedule
+            .anchors_at(attestation.height)
             .attester_keys
             .get(&attestation.validator_id)
             .ok_or_else(|| format!("{} is not a registered attester", attestation.validator_id))?;
@@ -283,11 +295,24 @@ mod tests {
         store
     }
 
+    fn attesting(attester_keys: HashMap<String, String>) -> Arc<EpochSchedule> {
+        Arc::new(
+            EpochSchedule::starting_with(crate::consensus::epochs::Epoch {
+                activation_height: 0,
+                validator_ids: Vec::new(),
+                vote_keys: Default::default(),
+                attester_keys: attester_keys.into_iter().collect(),
+                block_signers: Default::default(),
+            })
+            .unwrap(),
+        )
+    }
+
     fn attestor(id: &str, store: Arc<MemoryStore>) -> BlockAttestor {
         BlockAttestor {
             validator_id: id.to_string(),
             signer: SlhDsaSigningProvider::generate(),
-            attester_keys: HashMap::new(),
+            schedule: attesting(HashMap::new()),
             store,
             awaiting_blocks: Default::default(),
             sealing: Default::default(),
@@ -299,8 +324,10 @@ mod tests {
         let peer = attestor("v1", store_with_blocks(&[7]));
         let local_store = store_with_blocks(&[7, 8]);
         let mut local = attestor("v0", local_store.clone());
-        local.attester_keys =
-            HashMap::from([("v1".to_string(), hex::encode(peer.signer.public_key()))]);
+        local.schedule = attesting(HashMap::from([(
+            "v1".to_string(),
+            hex::encode(peer.signer.public_key()),
+        )]));
         let attestation = peer.attest(&peer.store.read_block(7).unwrap()).unwrap();
 
         let mut tampered = attestation.clone();
@@ -327,8 +354,10 @@ mod tests {
         let peer = attestor("v1", store_with_blocks(&[9]));
         let local_store = store_with_blocks(&[]);
         let mut local = attestor("v0", local_store.clone());
-        local.attester_keys =
-            HashMap::from([("v1".to_string(), hex::encode(peer.signer.public_key()))]);
+        local.schedule = attesting(HashMap::from([(
+            "v1".to_string(),
+            hex::encode(peer.signer.public_key()),
+        )]));
         let block = peer.store.read_block(9).unwrap();
         let early = peer.attest(&block).unwrap();
 
@@ -356,10 +385,10 @@ mod tests {
         let honest = attestor("v2", store_with_blocks(&[9]));
         let local_store = store_with_blocks(&[]);
         let mut local = attestor("v0", local_store.clone());
-        local.attester_keys = HashMap::from([
+        local.schedule = attesting(HashMap::from([
             ("v1".to_string(), hex::encode(flooder.signer.public_key())),
             ("v2".to_string(), hex::encode(honest.signer.public_key())),
-        ]);
+        ]));
         let block = honest.store.read_block(9).unwrap();
         let kept = honest.attest(&block).unwrap();
         local.accept(&kept).unwrap();
@@ -441,10 +470,10 @@ mod tests {
     fn only_own_seals_of_heights_missing_an_attester_are_resent() {
         let store = store_with_blocks(&[1, 2, 3]);
         let mut local = attestor("v0", store.clone());
-        local.attester_keys = HashMap::from([
+        local.schedule = attesting(HashMap::from([
             ("v0".to_string(), hex::encode(local.signer.public_key())),
             ("v1".to_string(), "ab".repeat(PUBLIC_KEY_BYTES)),
-        ]);
+        ]));
         let complete = local.attest(&store.read_block(1).unwrap()).unwrap();
         store
             .write_block_attestation(&BlockAttestation {
@@ -475,8 +504,10 @@ mod tests {
             original.signer.public_key_bytes(),
         )
         .unwrap();
-        resynced.attester_keys =
-            HashMap::from([("v0".to_string(), hex::encode(original.signer.public_key()))]);
+        resynced.schedule = attesting(HashMap::from([(
+            "v0".to_string(),
+            hex::encode(original.signer.public_key()),
+        )]));
 
         let sealed = resynced.seal_missing(&own_seals, certify_all_but(0));
 

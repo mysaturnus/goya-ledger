@@ -323,6 +323,20 @@ fn version_message(
     }
 }
 
+fn trusted_peer_keys(
+    admission_gate: Option<&admission::AdmissionGate>,
+    signing_provider: Option<&dyn crate::identity::signing::SigningProvider>,
+) -> Vec<String> {
+    match admission_gate.map(admission::AdmissionGate::block_signers_at_tip) {
+        Some(Ok(signers)) => signers,
+        Some(Err(e)) => {
+            log::warn!("P2P: no trusted validator keys while the local tip is unreadable: {e}");
+            Vec::new()
+        }
+        None => crate::ordering::trusted_block_signers(signing_provider),
+    }
+}
+
 fn is_admissible_announcement(
     network_id: &str,
     p2p_address: &str,
@@ -951,7 +965,7 @@ impl Node {
                         }
 
                         let declared = p2p_address.as_deref().unwrap_or("");
-                        let trusted = crate::ordering::trusted_block_signers(signing_provider.as_deref());
+                        let trusted = trusted_peer_keys(admission_gate.as_deref(), signing_provider.as_deref());
                         let proof = (signer.as_str(), *signed_at, signature.as_str());
                         if is_admissible_announcement(network_id.as_deref().unwrap_or(""), declared, proof, &trusted) {
                             peers.lock().unwrap_or_else(|e| e.into_inner()).insert(declared.to_string());
@@ -1425,13 +1439,16 @@ impl Node {
             Message::OrderedBlock(block) => {
                 if matches!(role, NodeRole::Peer | NodeRole::PeerAndOrderer) {
                     if let Some(s) = &store {
-                        let trusted_signers =
-                            crate::ordering::trusted_block_signers(signing_provider.as_deref());
                         let admission = match admission_gate {
                             Some(gate) => gate.admit_gossiped(&block, std::time::Instant::now()),
-                            None => {
-                                admission::admit_block(s.as_ref(), &block, &trusted_signers, None)
-                            }
+                            None => admission::admit_block(
+                                s.as_ref(),
+                                &block,
+                                &crate::ordering::trusted_block_signers(
+                                    signing_provider.as_deref(),
+                                ),
+                                None,
+                            ),
                         };
                         match admission {
                             Ok(admission::Admission::Admitted) => {
@@ -1713,13 +1730,19 @@ impl Node {
                     justify_qc.len()
                 );
                 if let Some(tx) = bft_tx {
-                    if let Ok(block) = serde_json::from_slice(&block_data) {
+                    if let Ok(block) =
+                        serde_json::from_slice::<crate::storage::traits::Block>(&block_data)
+                    {
                         let Some(s) = &store else {
                             log::warn!("BFT: proposal round={round} rejected: no local store");
                             return Ok(None);
                         };
-                        let trusted_signers =
-                            crate::ordering::trusted_block_signers(signing_provider.as_deref());
+                        let trusted_signers = match admission_gate {
+                            Some(gate) => gate.schedule.block_signers_at(block.height),
+                            None => {
+                                crate::ordering::trusted_block_signers(signing_provider.as_deref())
+                            }
+                        };
                         if let Err(e) =
                             validate_bft_proposal(&block, &block_hash, s.as_ref(), &trusted_signers)
                         {
@@ -1889,7 +1912,10 @@ impl Node {
             }
         }
         let declared = p2p_address.unwrap_or_default();
-        let trusted = crate::ordering::trusted_block_signers(self.signing_provider.as_deref());
+        let trusted = trusted_peer_keys(
+            self.admission_gate.as_deref(),
+            self.signing_provider.as_deref(),
+        );
         let proof = (signer.as_str(), signed_at, signature.as_str());
         if declared != address
             || !is_admissible_announcement(&self.network_id, &declared, proof, &trusted)
@@ -3940,10 +3966,21 @@ mod tests {
         let attestor = BlockAttestor {
             validator_id: "v9".into(),
             signer: SlhDsaSigningProvider::generate(),
-            attester_keys: attesters
-                .iter()
-                .map(|(id, attester)| (id.clone(), hex::encode(attester.public_key())))
-                .collect(),
+            schedule: std::sync::Arc::new(
+                crate::consensus::epochs::EpochSchedule::starting_with(
+                    crate::consensus::epochs::Epoch {
+                        activation_height: 0,
+                        validator_ids: Vec::new(),
+                        vote_keys: Default::default(),
+                        attester_keys: attesters
+                            .iter()
+                            .map(|(id, attester)| (id.clone(), hex::encode(attester.public_key())))
+                            .collect(),
+                        block_signers: Default::default(),
+                    },
+                )
+                .unwrap(),
+            ),
             store: store.clone(),
             awaiting_blocks: Default::default(),
             sealing: Default::default(),

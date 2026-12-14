@@ -14,6 +14,7 @@ pub mod controller;
 pub mod dag;
 pub mod dpos;
 pub mod engine;
+pub mod epochs;
 pub mod equivocation;
 pub mod fork_choice;
 pub mod receipt;

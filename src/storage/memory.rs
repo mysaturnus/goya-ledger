@@ -34,6 +34,7 @@ pub struct MemoryStore {
     lexcontracts: Mutex<HashMap<String, crate::lexchain::types::LexContract>>,
     block_attestations: Mutex<HashMap<(u64, String), BlockAttestation>>,
     algorithm_quarantine: Mutex<crate::crypto::quarantine::AlgorithmQuarantine>,
+    genesis_epoch: Mutex<Option<crate::consensus::epochs::Epoch>>,
     state_versions: Mutex<HashMap<String, StateVersion>>,
 }
 
@@ -56,6 +57,7 @@ impl MemoryStore {
             lexcontracts: Mutex::new(HashMap::new()),
             block_attestations: Mutex::new(HashMap::new()),
             algorithm_quarantine: Mutex::new(Default::default()),
+            genesis_epoch: Mutex::new(None),
             state_versions: Mutex::new(HashMap::new()),
         }
     }
@@ -225,6 +227,19 @@ impl BlockStore for MemoryStore {
     ) -> StorageResult<crate::crypto::quarantine::AlgorithmQuarantine> {
         Ok(self
             .algorithm_quarantine
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone())
+    }
+
+    fn write_genesis_epoch(&self, epoch: &crate::consensus::epochs::Epoch) -> StorageResult<()> {
+        *self.genesis_epoch.lock().unwrap_or_else(|e| e.into_inner()) = Some(epoch.clone());
+        Ok(())
+    }
+
+    fn read_genesis_epoch(&self) -> StorageResult<Option<crate::consensus::epochs::Epoch>> {
+        Ok(self
+            .genesis_epoch
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone())
