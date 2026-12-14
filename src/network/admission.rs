@@ -2,6 +2,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use crate::consensus::epochs::EpochSchedule;
 use crate::consensus::receipt::{verify_commit_qc, TrustAnchors};
 use crate::storage::traits::{Block, BlockAttestation, BlockStore};
 
@@ -80,24 +81,22 @@ struct PendingBlocks {
 }
 
 pub struct AdmissionGate {
-    pub anchors: TrustAnchors,
+    pub schedule: Arc<EpochSchedule>,
     store: Arc<dyn BlockStore>,
-    trusted_signers: Vec<String>,
     pending: Mutex<PendingBlocks>,
 }
 
 impl AdmissionGate {
-    pub fn new(
-        anchors: TrustAnchors,
-        store: Arc<dyn BlockStore>,
-        trusted_signers: Vec<String>,
-    ) -> Self {
+    pub fn new(schedule: Arc<EpochSchedule>, store: Arc<dyn BlockStore>) -> Self {
         Self {
-            anchors,
+            schedule,
             store,
-            trusted_signers,
             pending: Mutex::default(),
         }
+    }
+
+    pub fn block_signers_at_tip(&self) -> Result<Vec<String>, String> {
+        Ok(self.schedule.block_signers_at(self.latest_height()? + 1))
     }
 
     pub fn admit_synced(
@@ -108,8 +107,8 @@ impl AdmissionGate {
         admit_block(
             self.store.as_ref(),
             block,
-            &self.trusted_signers,
-            Some((&self.anchors, attestations)),
+            &self.schedule.block_signers_at(block.height),
+            Some((self.schedule.anchors_at(block.height), attestations)),
         )
     }
 
@@ -139,7 +138,7 @@ impl AdmissionGate {
             .seals
             .iter()
             .any(|s| s.validator_id == seal.validator_id);
-        let verified = self.anchors.valid_seals(
+        let verified = self.schedule.anchors_at(seal.height).valid_seals(
             seal.height,
             &certified_hash(&held.block),
             std::slice::from_ref(seal),
@@ -250,6 +249,20 @@ mod tests {
         vec![hex::encode(keys().voters[0].public_key())]
     }
 
+    fn epoch_zero() -> crate::consensus::epochs::Epoch {
+        crate::consensus::epochs::Epoch {
+            activation_height: 0,
+            validator_ids: VALIDATORS.iter().map(|id| id.to_string()).collect(),
+            vote_keys: VALIDATORS
+                .iter()
+                .map(|id| id.to_string())
+                .zip(keys().voters.iter().map(|v| hex::encode(v.public_key())))
+                .collect(),
+            attester_keys: anchors().attester_keys.into_iter().collect(),
+            block_signers: trusted_signers().into_iter().collect(),
+        }
+    }
+
     fn unsigned_block(height: u64, parent_hash: [u8; 32], timestamp: u64) -> Block {
         Block {
             height,
@@ -326,7 +339,8 @@ mod tests {
         store
             .write_block(&unsigned_block(0, [0u8; 32], 1_796_000_000))
             .unwrap();
-        let gate = AdmissionGate::new(anchors(), store.clone(), trusted_signers());
+        let schedule = EpochSchedule::starting_with(epoch_zero()).unwrap();
+        let gate = AdmissionGate::new(Arc::new(schedule), store.clone());
         (gate, store)
     }
 

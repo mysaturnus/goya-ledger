@@ -606,6 +606,10 @@ pub trait BlockStore: Send + Sync {
         &self,
     ) -> StorageResult<crate::crypto::quarantine::AlgorithmQuarantine>;
 
+    fn write_genesis_epoch(&self, epoch: &crate::consensus::epochs::Epoch) -> StorageResult<()>;
+
+    fn read_genesis_epoch(&self) -> StorageResult<Option<crate::consensus::epochs::Epoch>>;
+
     fn chain_state_digest(&self) -> StorageResult<String> {
         Err(super::errors::StorageError::CheckpointError(
             "the chain state digest is defined over the RocksDB column families".to_string(),
@@ -936,6 +940,12 @@ impl<T: BlockStore> BlockStore for Arc<T> {
         &self,
     ) -> StorageResult<crate::crypto::quarantine::AlgorithmQuarantine> {
         (**self).read_algorithm_quarantine()
+    }
+    fn write_genesis_epoch(&self, epoch: &crate::consensus::epochs::Epoch) -> StorageResult<()> {
+        (**self).write_genesis_epoch(epoch)
+    }
+    fn read_genesis_epoch(&self) -> StorageResult<Option<crate::consensus::epochs::Epoch>> {
+        (**self).read_genesis_epoch()
     }
     fn chain_state_digest(&self) -> StorageResult<String> {
         (**self).chain_state_digest()

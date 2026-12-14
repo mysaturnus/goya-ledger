@@ -90,6 +90,7 @@ const CF_STATE_VERSIONS: &str = "state_versions";
 
 const META_LATEST_HEIGHT: &[u8] = b"latest_height";
 const META_ALGORITHM_QUARANTINE: &[u8] = b"algorithm_quarantine";
+const META_GENESIS_EPOCH: &[u8] = b"validator_epoch/0";
 
 const ALL_CFS: &[&str] = &[
     CF_BLOCKS,
@@ -723,6 +724,25 @@ impl BlockStore for RocksDbBlockStore {
                 .map_err(|e| StorageError::DeserializationError(e.to_string())),
             None => Ok(Default::default()),
         }
+    }
+
+    fn write_genesis_epoch(&self, epoch: &crate::consensus::epochs::Epoch) -> StorageResult<()> {
+        let value = serde_json::to_vec(epoch)
+            .map_err(|e| StorageError::SerializationError(e.to_string()))?;
+        self.db
+            .put_cf(&self.cf_meta()?, META_GENESIS_EPOCH, value)
+            .map_err(|e| StorageError::RocksDbError(e.to_string()))
+    }
+
+    fn read_genesis_epoch(&self) -> StorageResult<Option<crate::consensus::epochs::Epoch>> {
+        self.db
+            .get_cf(&self.cf_meta()?, META_GENESIS_EPOCH)
+            .map_err(|e| StorageError::RocksDbError(e.to_string()))?
+            .map(|bytes| {
+                serde_json::from_slice(&bytes)
+                    .map_err(|e| StorageError::DeserializationError(e.to_string()))
+            })
+            .transpose()
     }
 
     fn chain_state_digest(&self) -> StorageResult<String> {

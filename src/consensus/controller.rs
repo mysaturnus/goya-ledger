@@ -7,7 +7,7 @@ use std::sync::Arc;
 use tokio::sync::mpsc;
 
 use crate::consensus::attestation::BlockAttestor;
-use crate::consensus::bft::quorum::{QuorumValidator, SignatureVerifier};
+use crate::consensus::bft::quorum::SignatureVerifier;
 use crate::consensus::bft::round::{RoundAction, RoundEvent};
 use crate::consensus::bft::round_manager::{ManagerAction, RoundManager, RoundManagerConfig};
 use crate::consensus::bft::safety::ChainAncestryChecker;
@@ -16,6 +16,7 @@ use crate::consensus::bft::types::{
     TimeoutVote, VoteMessage,
 };
 use crate::consensus::bft::validator_registry::RegistryVerifier;
+use crate::consensus::epochs::EpochSchedule;
 use crate::consensus::receipt::verify_commit_qc;
 use crate::identity::signing::SigningProvider;
 use crate::mining::MiningService;
@@ -76,22 +77,23 @@ fn is_authentic_proposal(
 #[allow(clippy::too_many_arguments)]
 pub async fn run_bft_loop(
     node_id: String,
-    validators: Vec<String>,
+    schedule: Arc<EpochSchedule>,
     mut rx: mpsc::Receiver<BftEvent>,
     node: Arc<Node>,
     store: Arc<dyn crate::storage::BlockStore>,
     signer: Arc<dyn SigningProvider>,
     mining_service: Arc<MiningService>,
     tx_pool: Arc<std::sync::Mutex<TransactionPool>>,
-    verifier: RegistryVerifier,
     wake: Arc<tokio::sync::Notify>,
     attestor: Option<Arc<BlockAttestor>>,
 ) {
     let config = RoundManagerConfig::default();
+    let next_height = store.get_latest_height().map_or(0, |tip| tip + 1);
+    let validators = schedule.epoch_at(next_height).validator_ids.clone();
+    let verifier = schedule.verifier_at(next_height);
     let proposal_verifier = verifier.clone();
-    let commit_quorum = Arc::new(QuorumValidator::new(validators.clone(), verifier.clone()));
     if let Some(attestor) = attestor.clone() {
-        seal_at_startup(attestor, node.clone(), commit_quorum.clone());
+        seal_at_startup(attestor, node.clone());
     }
     let mut book = ProposalBook::new(store.clone());
     let mut manager = RoundManager::with_ancestry(
@@ -331,7 +333,7 @@ pub async fn run_bft_loop(
             }
             BftEvent::BlocksAdmitted(received) => {
                 if let Some(attestor) = attestor.clone() {
-                    seal_missing(attestor, node.clone(), commit_quorum.clone(), received);
+                    seal_missing(attestor, node.clone(), received);
                 }
             }
             BftEvent::Transaction(tx) => {
@@ -735,18 +737,16 @@ fn attest_committed(attestor: Arc<BlockAttestor>, node: Arc<Node>, block: Block)
     });
 }
 
-fn seal_missing(
-    attestor: Arc<BlockAttestor>,
-    node: Arc<Node>,
-    commit_quorum: Arc<QuorumValidator<RegistryVerifier>>,
-    received: Vec<BlockAttestation>,
-) {
-    let other_attesters = attestor.attester_keys.len().saturating_sub(1);
+fn certified_by_its_epoch(schedule: &EpochSchedule, block: &Block) -> Result<(), String> {
+    verify_commit_qc(block, &schedule.anchors_at(block.height).commit_quorum()).map(|_| ())
+}
+
+fn seal_missing(attestor: Arc<BlockAttestor>, node: Arc<Node>, received: Vec<BlockAttestation>) {
+    let other_attesters = attestor.other_attesters();
     tokio::spawn(async move {
         let sealing = tokio::task::spawn_blocking(move || {
-            attestor.seal_missing(&received, |block| {
-                verify_commit_qc(block, &commit_quorum).map(|_| ())
-            })
+            let schedule = attestor.schedule.clone();
+            attestor.seal_missing(&received, |block| certified_by_its_epoch(&schedule, block))
         });
         match sealing.await {
             Ok(sealed) if sealed.is_empty() => {}
@@ -761,17 +761,13 @@ fn seal_missing(
 
 const STARTUP_PEER_WAIT_SECS: u64 = 60;
 
-fn seal_at_startup(
-    attestor: Arc<BlockAttestor>,
-    node: Arc<Node>,
-    commit_quorum: Arc<QuorumValidator<RegistryVerifier>>,
-) {
+fn seal_at_startup(attestor: Arc<BlockAttestor>, node: Arc<Node>) {
     tokio::spawn(async move {
-        wait_for_peers(&node, attestor.attester_keys.len().saturating_sub(1)).await;
+        wait_for_peers(&node, attestor.other_attesters()).await;
         let sealing = tokio::task::spawn_blocking(move || {
-            let sealed = attestor.seal_missing(&[], |block| {
-                verify_commit_qc(block, &commit_quorum).map(|_| ())
-            });
+            let schedule = attestor.schedule.clone();
+            let sealed =
+                attestor.seal_missing(&[], |block| certified_by_its_epoch(&schedule, block));
             (sealed, attestor.own_seals_to_resend())
         });
         match sealing.await {
