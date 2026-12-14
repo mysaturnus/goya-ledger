@@ -164,8 +164,8 @@ impl VoteMessage {
 
 /// Aggregated proof that a quorum of validators voted for a block.
 ///
-/// A QC is valid when it contains >= `2f + 1` valid, distinct votes for
-/// `(phase, block_hash, round)` where `f = (total_validators - 1) / 3`.
+/// A QC is valid when it contains >= `⌊2n/3⌋ + 1` valid, distinct votes for
+/// `(phase, block_hash, round)` where `n` is the number of validators.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct QuorumCertificate {
     /// Hash of the certified block.

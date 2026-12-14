@@ -1,8 +1,7 @@
 //! Quorum validation logic for BFT consensus.
 //!
 //! Verifies that a [`QuorumCertificate`] contains enough valid, distinct votes
-//! to satisfy the BFT threshold: `2f + 1` out of `n` total validators, where
-//! `f = (n - 1) / 3`.
+//! to satisfy the BFT threshold: `⌊2n/3⌋ + 1` out of `n` total validators.
 
 use std::collections::HashSet;
 
@@ -71,12 +70,12 @@ impl<V: SignatureVerifier> QuorumValidator<V> {
         (n - 1) / 3
     }
 
-    /// Minimum votes required for quorum: `2f + 1`.
+    /// Minimum votes required for quorum: `⌊2n/3⌋ + 1`.
     pub fn quorum_threshold(&self) -> usize {
         if self.validators.is_empty() {
             return 0;
         }
-        2 * self.max_faulty() + 1
+        2 * self.validators.len() / 3 + 1
     }
 
     /// Validate a single vote: known voter + valid signature.
@@ -232,6 +231,20 @@ mod tests {
         let qv = QuorumValidator::new(validators(4), AcceptAllVerifier);
         assert_eq!(qv.max_faulty(), 1);
         assert_eq!(qv.quorum_threshold(), 3);
+    }
+
+    #[test]
+    fn threshold_5_validators() {
+        let qv = QuorumValidator::new(validators(5), AcceptAllVerifier);
+        assert_eq!(qv.max_faulty(), 1);
+        assert_eq!(qv.quorum_threshold(), 4);
+    }
+
+    #[test]
+    fn threshold_6_validators() {
+        let qv = QuorumValidator::new(validators(6), AcceptAllVerifier);
+        assert_eq!(qv.max_faulty(), 1);
+        assert_eq!(qv.quorum_threshold(), 5);
     }
 
     #[test]
@@ -407,5 +420,61 @@ mod tests {
         let votes: Vec<VoteMessage> = (0..4).map(|i| vote(1, 0, &format!("v{i}"))).collect();
         let qc = QuorumCertificate::new(BftPhase::Prepare, block_hash(1), 0, votes).unwrap();
         assert!(qv.validate_qc(&qc).is_err());
+    }
+
+    #[test]
+    fn any_two_quorums_share_an_honest_validator_and_f_faults_leave_a_quorum() {
+        for n in 4..=31 {
+            let qv = QuorumValidator::new(validators(n), AcceptAllVerifier);
+            let (q, f) = (qv.quorum_threshold(), qv.max_faulty());
+            assert!(
+                2 * q > n + f,
+                "n={n}: two quorums of {q} overlap in fewer than f+1={}",
+                f + 1
+            );
+            assert!(
+                q <= n - f,
+                "n={n}: quorum {q} unreachable with {f} validators down"
+            );
+        }
+    }
+
+    fn conflicting_qc_pairs(n: usize) -> Vec<(QuorumCertificate, QuorumCertificate)> {
+        let faulty = (n - 1) / 3;
+        let qc_for = |side: usize, split: usize| {
+            let votes = (0..n)
+                .filter(|&i| i < faulty || (split >> (i - faulty)) & 1 == side)
+                .map(|i| vote(side as u8 + 1, 0, &format!("v{i}")))
+                .collect();
+            QuorumCertificate::new(BftPhase::Prepare, block_hash(side as u8 + 1), 0, votes).unwrap()
+        };
+        (0..1usize << (n - faulty))
+            .map(|split| (qc_for(0, split), qc_for(1, split)))
+            .collect()
+    }
+
+    #[test]
+    fn f_equivocating_validators_cannot_certify_two_conflicting_blocks() {
+        for n in [4, 5, 6, 7, 10] {
+            let qv = QuorumValidator::new(validators(n), AcceptAllVerifier);
+            for (a, b) in conflicting_qc_pairs(n) {
+                assert!(
+                    qv.validate_qc(&a).is_err() || qv.validate_qc(&b).is_err(),
+                    "n={n}: QCs of {} and {} votes both validated",
+                    a.voter_count(),
+                    b.voter_count()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn two_f_plus_one_lets_conflicting_blocks_both_reach_quorum_at_5_and_6() {
+        for n in [5, 6] {
+            let two_f_plus_one = 2 * ((n - 1) / 3) + 1;
+            assert!(conflicting_qc_pairs(n).iter().any(|(a, b)| {
+                a.voter_count() >= two_f_plus_one && b.voter_count() >= two_f_plus_one
+            }));
+        }
     }
 }

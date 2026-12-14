@@ -1,7 +1,7 @@
 //! Vote accumulator for BFT rounds.
 //!
 //! Collects individual [`VoteMessage`]s for a specific `(phase, round, block_hash)`
-//! and signals when quorum (`2f + 1`) is reached, producing a [`QuorumCertificate`].
+//! and signals when quorum (`⌊2n/3⌋ + 1`) is reached, producing a [`QuorumCertificate`].
 
 use std::collections::HashMap;
 
