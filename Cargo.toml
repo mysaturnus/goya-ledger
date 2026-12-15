@@ -120,3 +120,7 @@ path = "src/bin/pairwise_subjects.rs"
 [[bin]]
 name = "rebuild-chain-state"
 path = "src/bin/rebuild_chain_state.rs"
+
+[[bin]]
+name = "goya-valset"
+path = "src/bin/goya_valset.rs"

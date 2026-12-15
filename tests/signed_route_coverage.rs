@@ -63,7 +63,11 @@ const SWITCHED_OFF_HANDLERS: [&str; 53] = [
     "get_airdrop_tiers",
 ];
 
-const UNSIGNED_WRITE_HANDLERS: [(&str, &str); 38] = [
+const UNSIGNED_WRITE_HANDLERS: [(&str, &str); 39] = [
+    (
+        "submit_validator_set_change",
+        "the body carries the active epoch's validator quorum ML-DSA signatures and each joining validator's ML-DSA and SLH-DSA proofs of possession, checked before queueing and again when the block applies it; refused on mainnet until validator set activation ships",
+    ),
     (
         "verify_pin",
         "checks a PIN against its stored hash; five failed attempts void the PIN",

@@ -215,6 +215,7 @@ pub enum TxPayload {
     QuarantineAlgorithm {
         order: crate::crypto::quarantine::QuarantineOrder,
     },
+    ChangeValidatorSet(crate::consensus::set_change::SignedValidatorSetChange),
 }
 
 impl Transaction {
@@ -610,6 +611,14 @@ pub trait BlockStore: Send + Sync {
 
     fn read_genesis_epoch(&self) -> StorageResult<Option<crate::consensus::epochs::Epoch>>;
 
+    fn write_validator_epoch(
+        &self,
+        number: u64,
+        epoch: &crate::consensus::epochs::Epoch,
+    ) -> StorageResult<()>;
+
+    fn validator_epochs(&self) -> StorageResult<Vec<(u64, crate::consensus::epochs::Epoch)>>;
+
     fn chain_state_digest(&self) -> StorageResult<String> {
         Err(super::errors::StorageError::CheckpointError(
             "the chain state digest is defined over the RocksDB column families".to_string(),
@@ -946,6 +955,16 @@ impl<T: BlockStore> BlockStore for Arc<T> {
     }
     fn read_genesis_epoch(&self) -> StorageResult<Option<crate::consensus::epochs::Epoch>> {
         (**self).read_genesis_epoch()
+    }
+    fn write_validator_epoch(
+        &self,
+        number: u64,
+        epoch: &crate::consensus::epochs::Epoch,
+    ) -> StorageResult<()> {
+        (**self).write_validator_epoch(number, epoch)
+    }
+    fn validator_epochs(&self) -> StorageResult<Vec<(u64, crate::consensus::epochs::Epoch)>> {
+        (**self).validator_epochs()
     }
     fn chain_state_digest(&self) -> StorageResult<String> {
         (**self).chain_state_digest()

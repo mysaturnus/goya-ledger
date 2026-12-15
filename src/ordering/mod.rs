@@ -116,6 +116,7 @@ pub fn validate_incoming_block(
     if block.signature.is_empty() {
         return Err(format!("block {} is unsigned", block.height));
     }
+    crate::consensus::set_change::refuse_block_switched_off(store, block)?;
     let signing_hash = block_hash_for_signing(block);
     let signature_hex = hex::encode(&block.signature);
     let is_trusted = trusted_signers.iter().any(|key| {

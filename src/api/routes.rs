@@ -7,7 +7,7 @@ use crate::api::handlers::{
     compliance, credentials, crl, discovery, events, forensic, gateway, identity, identity_session,
     identity_vault, intelligence, interop, issuers, legal_oracle, msp, network, notarize, ocsp,
     oid4vci, oid4vp, oracle, organizations, pentest, pin, policy, private_data, regulatory,
-    snapshots, stats, stress, stripe, transactions, tsa, tsl, utilities, vault, zkp,
+    snapshots, stats, stress, stripe, transactions, tsa, tsl, utilities, validator_set, vault, zkp,
 };
 
 /// API routes configuration
@@ -50,6 +50,8 @@ impl ApiRoutes {
             .service(identity::revoke_identity)
             .service(identity::verify_signature)
             .service(identity::rotate_key)
+            .service(validator_set::submit_validator_set_change)
+            .service(validator_set::get_validator_set)
             .service(identity::upgrade_identity)
             .service(identity_vault::add_vault_entry)
             .service(identity_vault::revoke_vault_entry)

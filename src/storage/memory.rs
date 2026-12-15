@@ -1,6 +1,6 @@
 //! In-memory BlockStore implementation for testing and development.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Mutex;
 
 use super::errors::{StorageError, StorageResult};
@@ -35,6 +35,7 @@ pub struct MemoryStore {
     block_attestations: Mutex<HashMap<(u64, String), BlockAttestation>>,
     algorithm_quarantine: Mutex<crate::crypto::quarantine::AlgorithmQuarantine>,
     genesis_epoch: Mutex<Option<crate::consensus::epochs::Epoch>>,
+    validator_epochs: Mutex<BTreeMap<u64, crate::consensus::epochs::Epoch>>,
     state_versions: Mutex<HashMap<String, StateVersion>>,
 }
 
@@ -58,6 +59,7 @@ impl MemoryStore {
             block_attestations: Mutex::new(HashMap::new()),
             algorithm_quarantine: Mutex::new(Default::default()),
             genesis_epoch: Mutex::new(None),
+            validator_epochs: Mutex::new(BTreeMap::new()),
             state_versions: Mutex::new(HashMap::new()),
         }
     }
@@ -243,6 +245,28 @@ impl BlockStore for MemoryStore {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone())
+    }
+
+    fn write_validator_epoch(
+        &self,
+        number: u64,
+        epoch: &crate::consensus::epochs::Epoch,
+    ) -> StorageResult<()> {
+        self.validator_epochs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(number, epoch.clone());
+        Ok(())
+    }
+
+    fn validator_epochs(&self) -> StorageResult<Vec<(u64, crate::consensus::epochs::Epoch)>> {
+        Ok(self
+            .validator_epochs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .map(|(number, epoch)| (*number, epoch.clone()))
+            .collect())
     }
 
     fn list_credentials(&self) -> StorageResult<Vec<Credential>> {
