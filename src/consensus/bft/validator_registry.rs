@@ -137,15 +137,24 @@ impl ValidatorRegistry {
 #[derive(Clone)]
 pub struct RegistryVerifier {
     registry: Arc<ValidatorRegistry>,
+    epoch: u64,
 }
 
 impl RegistryVerifier {
     pub fn new(registry: Arc<ValidatorRegistry>) -> Self {
-        Self { registry }
+        Self { registry, epoch: 0 }
+    }
+
+    pub fn in_epoch(self, epoch: u64) -> Self {
+        Self { epoch, ..self }
     }
 }
 
 impl SignatureVerifier for RegistryVerifier {
+    fn epoch(&self) -> u64 {
+        self.epoch
+    }
+
     fn verify(&self, voter_id: &str, payload: &[u8], signature: &[u8]) -> bool {
         let pk_bytes = match self.registry.get(voter_id) {
             Some(pk) => pk,
@@ -253,7 +262,7 @@ mod tests {
         let verifier = RegistryVerifier::new(reg);
 
         let bh = [0xAAu8; 32];
-        let payload = VoteMessage::signing_payload_v2(BftPhase::Prepare, &bh, 5, &id);
+        let payload = VoteMessage::signing_payload_in(0, BftPhase::Prepare, &bh, 5, &id);
         let sig = signer.sign(&payload).unwrap();
 
         assert!(verifier.verify(&id, &payload, &sig));
@@ -267,7 +276,7 @@ mod tests {
         let verifier = RegistryVerifier::new(reg);
 
         let bh = [0xAAu8; 32];
-        let payload = VoteMessage::signing_payload_v2(BftPhase::Prepare, &bh, 5, &id_a);
+        let payload = VoteMessage::signing_payload_in(0, BftPhase::Prepare, &bh, 5, &id_a);
         let sig = signer_a.sign(&payload).unwrap();
 
         // Signature by A verified with B's key → reject.
@@ -281,13 +290,14 @@ mod tests {
         let verifier = RegistryVerifier::new(reg);
 
         let bh = [0xAAu8; 32];
-        let payload = VoteMessage::signing_payload_v2(BftPhase::Prepare, &bh, 5, &id);
+        let payload = VoteMessage::signing_payload_in(0, BftPhase::Prepare, &bh, 5, &id);
         let sig = signer.sign(&payload).unwrap();
 
         // Tamper block_hash in payload.
         let mut tampered_bh = [0xAAu8; 32];
         tampered_bh[0] = 0xBB;
-        let bad_payload = VoteMessage::signing_payload_v2(BftPhase::Prepare, &tampered_bh, 5, &id);
+        let bad_payload =
+            VoteMessage::signing_payload_in(0, BftPhase::Prepare, &tampered_bh, 5, &id);
         assert!(!verifier.verify(&id, &bad_payload, &sig));
     }
 
@@ -298,10 +308,10 @@ mod tests {
         let verifier = RegistryVerifier::new(reg);
 
         let bh = [0xAAu8; 32];
-        let payload = VoteMessage::signing_payload_v2(BftPhase::Prepare, &bh, 5, &id);
+        let payload = VoteMessage::signing_payload_in(0, BftPhase::Prepare, &bh, 5, &id);
         let sig = signer.sign(&payload).unwrap();
 
-        let bad_payload = VoteMessage::signing_payload_v2(BftPhase::Prepare, &bh, 99, &id);
+        let bad_payload = VoteMessage::signing_payload_in(0, BftPhase::Prepare, &bh, 99, &id);
         assert!(!verifier.verify(&id, &bad_payload, &sig));
     }
 
@@ -312,10 +322,10 @@ mod tests {
         let verifier = RegistryVerifier::new(reg);
 
         let bh = [0xAAu8; 32];
-        let payload = VoteMessage::signing_payload_v2(BftPhase::Prepare, &bh, 5, &id);
+        let payload = VoteMessage::signing_payload_in(0, BftPhase::Prepare, &bh, 5, &id);
         let sig = signer.sign(&payload).unwrap();
 
-        let bad_payload = VoteMessage::signing_payload_v2(BftPhase::Commit, &bh, 5, &id);
+        let bad_payload = VoteMessage::signing_payload_in(0, BftPhase::Commit, &bh, 5, &id);
         assert!(!verifier.verify(&id, &bad_payload, &sig));
     }
 
@@ -327,11 +337,11 @@ mod tests {
         let verifier = RegistryVerifier::new(reg);
 
         let bh = [0xAAu8; 32];
-        let payload = VoteMessage::signing_payload_v2(BftPhase::Prepare, &bh, 5, &id);
+        let payload = VoteMessage::signing_payload_in(0, BftPhase::Prepare, &bh, 5, &id);
         let sig = signer.sign(&payload).unwrap();
 
         // Verify with the same key (id) but the payload was for a different voter_id.
-        let bad_payload = VoteMessage::signing_payload_v2(BftPhase::Prepare, &bh, 5, &id2);
+        let bad_payload = VoteMessage::signing_payload_in(0, BftPhase::Prepare, &bh, 5, &id2);
         assert!(!verifier.verify(&id, &bad_payload, &sig));
     }
 
@@ -342,7 +352,7 @@ mod tests {
         let verifier = RegistryVerifier::new(reg);
 
         let bh = [0xAAu8; 32];
-        let payload = VoteMessage::signing_payload_v2(BftPhase::Prepare, &bh, 5, &id);
+        let payload = VoteMessage::signing_payload_in(0, BftPhase::Prepare, &bh, 5, &id);
         let mut sig = signer.sign(&payload).unwrap();
         sig[100] ^= 0xFF; // flip a bit
 
@@ -376,7 +386,7 @@ mod tests {
 
         // 3 validators sign.
         for (id, _, signer) in pairs.iter().take(3) {
-            let payload = VoteMessage::signing_payload_v2(phase, &bh, round, id);
+            let payload = VoteMessage::signing_payload_in(0, phase, &bh, round, id);
             let sig = signer.sign(&payload).unwrap();
             assert!(
                 verifier.verify(id, &payload, &sig),
@@ -387,11 +397,82 @@ mod tests {
         // 4th validator's forged signature (signed by validator 0) rejects.
         let (ref id_3, _, _) = pairs[3];
         let (_, _, ref signer_0) = pairs[0];
-        let payload_3 = VoteMessage::signing_payload_v2(phase, &bh, round, id_3);
+        let payload_3 = VoteMessage::signing_payload_in(0, phase, &bh, round, id_3);
         let forged_sig = signer_0.sign(&payload_3).unwrap();
         assert!(
             !verifier.verify(id_3, &payload_3, &forged_sig),
             "forged signature must reject"
         );
+    }
+
+    #[test]
+    fn a_commit_qc_verifies_only_in_the_epoch_it_was_signed_in() {
+        use crate::consensus::bft::quorum::QuorumValidator;
+        use crate::consensus::bft::types::{QcError, QuorumCertificate};
+        use crate::consensus::bft::vote_collector::{VoteCollector, VoteResult};
+
+        let pairs: Vec<_> = (0..4).map(|_| gen_keypair()).collect();
+        let entries: Vec<(String, Vec<u8>)> = pairs
+            .iter()
+            .map(|(id, pk, _)| (id.clone(), pk.clone()))
+            .collect();
+        let registry = Arc::new(make_registry(&entries));
+        let validators: Vec<String> = pairs.iter().map(|(id, _, _)| id.clone()).collect();
+        let in_epoch = |epoch| {
+            QuorumValidator::new(
+                validators.clone(),
+                RegistryVerifier::new(registry.clone()).in_epoch(epoch),
+            )
+        };
+        let bh = [0x42u8; 32];
+        let votes_in = |epoch| -> Vec<VoteMessage> {
+            pairs
+                .iter()
+                .take(3)
+                .map(|(id, _, signer)| VoteMessage {
+                    block_hash: bh,
+                    round: 7,
+                    phase: BftPhase::Commit,
+                    voter_id: id.clone(),
+                    signature: signer
+                        .sign(&VoteMessage::signing_payload_in(
+                            epoch,
+                            BftPhase::Commit,
+                            &bh,
+                            7,
+                            id,
+                        ))
+                        .unwrap(),
+                })
+                .collect()
+        };
+        let mut collector = VoteCollector::new(BftPhase::Commit, 7, bh, in_epoch(1));
+        let results: Vec<VoteResult> = votes_in(1)
+            .into_iter()
+            .map(|vote| collector.add_vote(vote))
+            .collect();
+        let Some(VoteResult::QuorumReached { qc: epoch_one }) = results.last().cloned() else {
+            panic!("three epoch 1 votes must reach quorum: {results:?}");
+        };
+        let epoch_zero = QuorumCertificate::new(BftPhase::Commit, bh, 7, votes_in(0)).unwrap();
+
+        assert_eq!(epoch_one.epoch, 1);
+        assert_eq!(in_epoch(1).validate_qc(&epoch_one), Ok(()));
+        assert_eq!(in_epoch(0).validate_qc(&epoch_zero), Ok(()));
+        assert_eq!(
+            in_epoch(0).validate_qc(&epoch_one),
+            Err(QcError::MismatchedEpoch {
+                expected: 0,
+                got: 1
+            })
+        );
+        assert!(matches!(
+            in_epoch(0).validate_qc(&epoch_one.clone().in_epoch(0)),
+            Err(QcError::InvalidSignature(_))
+        ));
+        assert!(matches!(
+            in_epoch(1).validate_qc(&epoch_zero.in_epoch(1)),
+            Err(QcError::InvalidSignature(_))
+        ));
     }
 }

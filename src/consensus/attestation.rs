@@ -24,7 +24,20 @@ pub struct BlockAttestor {
 }
 
 impl BlockAttestor {
+    pub fn is_attester_at(&self, height: u64) -> bool {
+        self.schedule
+            .anchors_at(height)
+            .attester_keys
+            .contains_key(&self.validator_id)
+    }
+
     pub fn attest(&self, block: &Block) -> Result<BlockAttestation, String> {
+        if !self.is_attester_at(block.height) {
+            return Err(format!(
+                "{} does not seal block {}: not an attester of the epoch in force there",
+                self.validator_id, block.height
+            ));
+        }
         let _sealing = self.sealing.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(own) = self.own_attestation(block.height)? {
             return Ok(own);
@@ -105,7 +118,7 @@ impl BlockAttestor {
         height: u64,
         certify: &impl Fn(&Block) -> Result<(), String>,
     ) -> Result<Option<BlockAttestation>, String> {
-        if self.own_attestation(height)?.is_some() {
+        if !self.is_attester_at(height) || self.own_attestation(height)?.is_some() {
             return Ok(None);
         }
         let block = match self.store.read_block(height) {
@@ -142,10 +155,8 @@ impl BlockAttestor {
     }
 
     pub fn accept(&self, attestation: &BlockAttestation) -> Result<(), String> {
-        let public_key = self
-            .schedule
-            .anchors_at(attestation.height)
-            .attester_keys
+        let attester_keys = self.schedule.anchors_at(attestation.height).attester_keys;
+        let public_key = attester_keys
             .get(&attestation.validator_id)
             .ok_or_else(|| format!("{} is not a registered attester", attestation.validator_id))?;
         let block = match self.store.read_block(attestation.height) {
@@ -297,22 +308,38 @@ mod tests {
 
     fn attesting(attester_keys: HashMap<String, String>) -> Arc<EpochSchedule> {
         Arc::new(
-            EpochSchedule::starting_with(crate::consensus::epochs::Epoch {
-                activation_height: 0,
-                validator_ids: Vec::new(),
-                vote_keys: Default::default(),
-                attester_keys: attester_keys.into_iter().collect(),
-                block_signers: Default::default(),
-            })
+            EpochSchedule::pinned_in(
+                Arc::new(MemoryStore::new()),
+                crate::consensus::epochs::Epoch {
+                    activation_height: 0,
+                    validator_ids: Vec::new(),
+                    vote_keys: Default::default(),
+                    attester_keys: attester_keys.into_iter().collect(),
+                    block_signers: Default::default(),
+                },
+            )
             .unwrap(),
         )
     }
 
+    fn sealers(attestors: &[&BlockAttestor]) -> Arc<EpochSchedule> {
+        attesting(
+            attestors
+                .iter()
+                .map(|a| (a.validator_id.clone(), hex::encode(a.signer.public_key())))
+                .collect(),
+        )
+    }
+
     fn attestor(id: &str, store: Arc<MemoryStore>) -> BlockAttestor {
+        let signer = SlhDsaSigningProvider::generate();
         BlockAttestor {
             validator_id: id.to_string(),
-            signer: SlhDsaSigningProvider::generate(),
-            schedule: attesting(HashMap::new()),
+            schedule: attesting(HashMap::from([(
+                id.to_string(),
+                hex::encode(signer.public_key()),
+            )])),
+            signer,
             store,
             awaiting_blocks: Default::default(),
             sealing: Default::default(),
@@ -324,10 +351,7 @@ mod tests {
         let peer = attestor("v1", store_with_blocks(&[7]));
         let local_store = store_with_blocks(&[7, 8]);
         let mut local = attestor("v0", local_store.clone());
-        local.schedule = attesting(HashMap::from([(
-            "v1".to_string(),
-            hex::encode(peer.signer.public_key()),
-        )]));
+        local.schedule = sealers(&[&local, &peer]);
         let attestation = peer.attest(&peer.store.read_block(7).unwrap()).unwrap();
 
         let mut tampered = attestation.clone();
@@ -354,10 +378,7 @@ mod tests {
         let peer = attestor("v1", store_with_blocks(&[9]));
         let local_store = store_with_blocks(&[]);
         let mut local = attestor("v0", local_store.clone());
-        local.schedule = attesting(HashMap::from([(
-            "v1".to_string(),
-            hex::encode(peer.signer.public_key()),
-        )]));
+        local.schedule = sealers(&[&local, &peer]);
         let block = peer.store.read_block(9).unwrap();
         let early = peer.attest(&block).unwrap();
 
@@ -385,10 +406,7 @@ mod tests {
         let honest = attestor("v2", store_with_blocks(&[9]));
         let local_store = store_with_blocks(&[]);
         let mut local = attestor("v0", local_store.clone());
-        local.schedule = attesting(HashMap::from([
-            ("v1".to_string(), hex::encode(flooder.signer.public_key())),
-            ("v2".to_string(), hex::encode(honest.signer.public_key())),
-        ]));
+        local.schedule = sealers(&[&local, &flooder, &honest]);
         let block = honest.store.read_block(9).unwrap();
         let kept = honest.attest(&block).unwrap();
         local.accept(&kept).unwrap();
@@ -464,6 +482,42 @@ mod tests {
             )
             .unwrap());
         assert!(local.seal_missing(&[], certify_all_but(6)).is_empty());
+    }
+
+    #[test]
+    fn a_validator_seals_only_heights_of_epochs_it_belongs_to() {
+        let store = store_with_blocks(&[3, 4, 5, 6]);
+        let mut leaving = attestor("v0", store.clone());
+        let epochs: Arc<dyn BlockStore> = Arc::new(MemoryStore::new());
+        let own_key = hex::encode(leaving.signer.public_key());
+        let genesis = crate::consensus::epochs::Epoch {
+            activation_height: 0,
+            validator_ids: vec!["v0".into()],
+            vote_keys: Default::default(),
+            attester_keys: [("v0".to_string(), own_key)].into(),
+            block_signers: Default::default(),
+        };
+        leaving.schedule =
+            Arc::new(EpochSchedule::pinned_in(epochs.clone(), genesis.clone()).unwrap());
+        epochs
+            .write_validator_epoch(
+                1,
+                &crate::consensus::epochs::Epoch {
+                    activation_height: 5,
+                    validator_ids: vec!["v1".into()],
+                    attester_keys: [("v1".to_string(), "ab".repeat(PUBLIC_KEY_BYTES))].into(),
+                    ..genesis
+                },
+            )
+            .unwrap();
+        leaving.attest(&store.read_block(3).unwrap()).unwrap();
+
+        let sealed = leaving.seal_missing(&[], certify_all_but(0));
+
+        assert_eq!(heights(&sealed), vec![4]);
+        assert!(leaving.attest(&store.read_block(5).unwrap()).is_err());
+        assert!(store.block_attestations(5).unwrap().is_empty());
+        assert!(store.block_attestations(6).unwrap().is_empty());
     }
 
     #[test]

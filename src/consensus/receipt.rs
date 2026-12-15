@@ -27,6 +27,7 @@ pub struct BlockReceipt {
 
 #[derive(Clone)]
 pub struct TrustAnchors {
+    pub epoch: u64,
     pub validators: ValidatorRegistry,
     pub attester_keys: HashMap<String, String>,
 }
@@ -153,7 +154,7 @@ impl TrustAnchors {
     pub fn commit_quorum(&self) -> QuorumValidator<RegistryVerifier> {
         QuorumValidator::new(
             self.validators.validator_ids(),
-            RegistryVerifier::new(Arc::new(self.validators.clone())),
+            RegistryVerifier::new(Arc::new(self.validators.clone())).in_epoch(self.epoch),
         )
     }
 
@@ -247,7 +248,8 @@ mod tests {
                 phase: BftPhase::Commit,
                 voter_id: id.to_string(),
                 signature: voter
-                    .sign(&VoteMessage::signing_payload_v2(
+                    .sign(&VoteMessage::signing_payload_in(
+                        0,
                         BftPhase::Commit,
                         &certified,
                         2,
@@ -307,6 +309,7 @@ mod tests {
             block.commit_qc = Some(commit_qc(&voters, &block));
             let receipt = receipt_for(&block, &attest(&attesters, &block), "notarize:c");
             let anchors = TrustAnchors {
+                epoch: 0,
                 validators: ValidatorRegistry::from_map(
                     VALIDATORS
                         .iter()
@@ -406,6 +409,7 @@ mod tests {
     fn empty_trust_anchors_accept_nothing() {
         let (receipt, _) = committed_receipt();
         let anchors = TrustAnchors {
+            epoch: 0,
             validators: ValidatorRegistry::from_map(HashMap::new()),
             attester_keys: HashMap::new(),
         };

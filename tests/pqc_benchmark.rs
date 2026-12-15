@@ -298,7 +298,8 @@ fn bft_rounds_with_algorithm(algo: SigningAlgorithm, rounds: usize) -> f64 {
 
         for phase in [BftPhase::Prepare, BftPhase::PreCommit, BftPhase::Commit] {
             for (i, provider) in validators.iter().enumerate().take(3) {
-                let payload = VoteMessage::signing_payload_v2(phase, &bh, round, &validator_ids[i]);
+                let payload =
+                    VoteMessage::signing_payload_in(0, phase, &bh, round, &validator_ids[i]);
                 let sig = provider.sign(&payload).unwrap();
                 let vote = VoteMessage {
                     block_hash: bh,

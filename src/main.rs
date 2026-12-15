@@ -702,7 +702,7 @@ async fn async_main_inner() -> std::io::Result<()> {
     let bft_schedule = bft_enabled.as_ref().map(|validator_csv| {
         let configured = genesis_epoch_from_env(validator_csv, signing_provider.as_ref());
         Arc::new(
-            crate::consensus::epochs::EpochSchedule::pinned_in(gateway_store.as_ref(), configured)
+            crate::consensus::epochs::EpochSchedule::pinned_in(gateway_store.clone(), configured)
                 .unwrap_or_else(|e| panic!("FATAL: {e}")),
         )
     });

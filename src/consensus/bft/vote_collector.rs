@@ -122,7 +122,9 @@ impl<V: SignatureVerifier> VoteCollector<V> {
             self.quorum_reached = true;
             let votes: Vec<VoteMessage> = self.votes.values().cloned().collect();
             match QuorumCertificate::new(self.phase, self.block_hash, self.round, votes) {
-                Ok(qc) => VoteResult::QuorumReached { qc },
+                Ok(qc) => VoteResult::QuorumReached {
+                    qc: qc.in_epoch(self.quorum_validator.epoch()),
+                },
                 Err(e) => VoteResult::Rejected { reason: e },
             }
         } else {

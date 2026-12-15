@@ -797,6 +797,7 @@ fn e2e_byzantine_forged_justify_qc_rejected() {
     net.start_all();
 
     let forged_qc = QuorumCertificate {
+        epoch: 0,
         block_hash: block_hash(999),
         round: 999,
         phase: BftPhase::Prepare,
@@ -835,6 +836,7 @@ fn e2e_forged_qc_insufficient_votes_rejected() {
     net.start_all();
 
     let weak_qc = QuorumCertificate {
+        epoch: 0,
         block_hash: block_hash(999),
         round: 999,
         phase: BftPhase::Prepare,
@@ -871,6 +873,7 @@ fn e2e_forged_qc_duplicate_voter_rejected() {
     net.start_all();
 
     let dup_qc = QuorumCertificate {
+        epoch: 0,
         block_hash: block_hash(0),
         round: 0,
         phase: BftPhase::Prepare,

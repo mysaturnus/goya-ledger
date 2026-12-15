@@ -68,7 +68,7 @@ fn is_authentic_proposal(
     leader_id == round_leader
         && verifier.verify(
             leader_id,
-            &proposal_signing_payload(block_hash, round, leader_id),
+            &proposal_signing_payload(verifier.epoch(), block_hash, round, leader_id),
             leader_signature,
         )
 }
@@ -89,13 +89,21 @@ pub async fn run_bft_loop(
 ) {
     let config = RoundManagerConfig::default();
     let next_height = store.get_latest_height().map_or(0, |tip| tip + 1);
-    let validators = schedule.epoch_at(next_height).validator_ids.clone();
+    let validators = schedule.epoch_at(next_height).validator_ids;
     let verifier = schedule.verifier_at(next_height);
     let proposal_verifier = verifier.clone();
     if let Some(attestor) = attestor.clone() {
         seal_at_startup(attestor, node.clone());
     }
-    let mut book = ProposalBook::new(store.clone());
+    if verifier.epoch() > 0 {
+        log::error!(
+            "BFT: height {next_height} belongs to epoch {}; entering a new epoch needs the epoch boundary release, consensus stays idle",
+            verifier.epoch()
+        );
+        while rx.recv().await.is_some() {}
+        return;
+    }
+    let mut book = ProposalBook::new(store.clone(), schedule.clone());
     let mut manager = RoundManager::with_ancestry(
         node_id.clone(),
         validators,
@@ -148,7 +156,7 @@ pub async fn run_bft_loop(
                     let vote = TimeoutVote {
                         round,
                         voter_id: node_id.clone(),
-                        signature: signer.sign(&timeout_signing_payload(round, &node_id)).unwrap_or_default(),
+                        signature: signer.sign(&timeout_signing_payload(manager.epoch(), round, &node_id)).unwrap_or_default(),
                     };
                     let message = manager.timeout_message(vote);
                     node.broadcast_message(&crate::network::Message::BftTimeout(message.clone())).await;
@@ -209,6 +217,10 @@ pub async fn run_bft_loop(
                 }
                 if crate::mining::block_hash(&block) != block_hash {
                     log::warn!("BFT: rejected proposal from {leader_id} in round {round}: block body does not hash to {}", hex::encode(block_hash));
+                    continue;
+                }
+                if !book.is_decidable(block.height, manager.epoch()) {
+                    log::warn!("BFT: rejected proposal from {leader_id} in round {round}: block {} lies outside epoch {}", block.height, manager.epoch());
                     continue;
                 }
                 book.record(&block);
@@ -407,15 +419,25 @@ struct ProposalBook {
     ancestry: Arc<ChainAncestryChecker>,
     bodies: HashMap<[u8; 32], Block>,
     store: Arc<dyn BlockStore>,
+    schedule: Arc<EpochSchedule>,
 }
 
 impl ProposalBook {
-    fn new(store: Arc<dyn BlockStore>) -> Self {
+    fn new(store: Arc<dyn BlockStore>, schedule: Arc<EpochSchedule>) -> Self {
         Self {
             ancestry: Arc::new(ChainAncestryChecker::new(store.clone())),
             bodies: HashMap::new(),
             store,
+            schedule,
         }
+    }
+
+    fn is_decidable(&self, height: u64, epoch: u64) -> bool {
+        self.schedule.number_at(height) == epoch
+    }
+
+    fn next_height(&self) -> u64 {
+        self.store.get_latest_height().map_or(0, |tip| tip + 1)
     }
 
     fn record(&mut self, block: &Block) {
@@ -510,6 +532,14 @@ async fn try_mine_and_propose(
     tx_pool: &Arc<std::sync::Mutex<TransactionPool>>,
     book: &mut ProposalBook,
 ) {
+    let next_height = book.next_height();
+    if !book.is_decidable(next_height, manager.epoch()) {
+        log::warn!(
+            "BFT: not proposing block {next_height}: it lies outside epoch {}",
+            manager.epoch()
+        );
+        return;
+    }
     let Some(block) = build_proposal(book, manager.safety().high_qc(), mining_service, tx_pool)
     else {
         return;
@@ -527,6 +557,7 @@ async fn try_mine_and_propose(
         .unwrap_or_default();
     let leader_signature = signer
         .sign(&proposal_signing_payload(
+            manager.epoch(),
             &block_hash,
             manager.current_round(),
             node_id,
@@ -622,7 +653,8 @@ async fn handle_action(
     match action {
         ManagerAction::Round(RoundAction::SendVote(vote)) => {
             let mut signed_vote = vote.clone();
-            let payload = VoteMessage::signing_payload_v2(
+            let payload = VoteMessage::signing_payload_in(
+                manager.epoch(),
                 vote.phase,
                 &vote.block_hash,
                 vote.round,
@@ -651,8 +683,13 @@ async fn handle_action(
                 voter_id: node_id.to_string(),
                 signature: Vec::new(),
             };
-            let payload =
-                VoteMessage::signing_payload_v2(vote.phase, block_hash, vote.round, node_id);
+            let payload = VoteMessage::signing_payload_in(
+                manager.epoch(),
+                vote.phase,
+                block_hash,
+                vote.round,
+                node_id,
+            );
             vote.signature = signer.sign(&payload).unwrap_or_default();
             let self_action = manager.process_event(RoundEvent::Vote(vote.clone()));
             let msg = crate::network::Message::BftVote(vote);
@@ -686,7 +723,8 @@ async fn handle_action(
                     voter_id: node_id.to_string(),
                     signature: Vec::new(),
                 };
-                let payload = VoteMessage::signing_payload_v2(next, &bh, qc.round, node_id);
+                let payload =
+                    VoteMessage::signing_payload_in(manager.epoch(), next, &bh, qc.round, node_id);
                 vote.signature = signer.sign(&payload).unwrap_or_default();
                 let self_action = manager.process_event(RoundEvent::Vote(vote.clone()));
                 let msg = crate::network::Message::BftVote(vote);
@@ -731,6 +769,9 @@ fn forget_committed(tx_pool: &std::sync::Mutex<TransactionPool>, block: &Block) 
 }
 
 fn attest_committed(attestor: Arc<BlockAttestor>, node: Arc<Node>, block: Block) {
+    if !attestor.is_attester_at(block.height) {
+        return;
+    }
     tokio::spawn(async move {
         let height = block.height;
         match tokio::task::spawn_blocking(move || attestor.attest(&block)).await {
@@ -901,7 +942,7 @@ mod tests {
         let verifier = RegistryVerifier::new(Arc::new(registry));
         let hash = [7u8; 32];
         let signature = leader
-            .sign(&proposal_signing_payload(&hash, 4, "v0"))
+            .sign(&proposal_signing_payload(0, &hash, 4, "v0"))
             .unwrap();
         assert!(is_authentic_proposal(
             &verifier, "v0", 4, &hash, "v0", &signature
@@ -918,6 +959,64 @@ mod tests {
         assert!(!is_authentic_proposal(
             &verifier, "v1", 4, &hash, "v0", &signature
         ));
+    }
+
+    #[test]
+    fn a_proposal_verifies_only_in_the_epoch_it_was_signed_in() {
+        use crate::consensus::bft::validator_registry::ValidatorRegistry;
+        use crate::identity::signing::MlDsaSigningProvider;
+        let leader = MlDsaSigningProvider::generate();
+        let registry = Arc::new(ValidatorRegistry::from_map(HashMap::from([(
+            "v0".to_string(),
+            leader.public_key(),
+        )])));
+        let hash = [7u8; 32];
+        let signed_in = |epoch| {
+            leader
+                .sign(&proposal_signing_payload(epoch, &hash, 4, "v0"))
+                .unwrap()
+        };
+        let authentic = |verifier_epoch, signature: &[u8]| {
+            is_authentic_proposal(
+                &RegistryVerifier::new(registry.clone()).in_epoch(verifier_epoch),
+                "v0",
+                4,
+                &hash,
+                "v0",
+                signature,
+            )
+        };
+
+        assert!(authentic(1, &signed_in(1)));
+        assert!(!authentic(0, &signed_in(1)));
+        assert!(!authentic(1, &signed_in(0)));
+    }
+
+    #[test]
+    fn the_loop_decides_no_height_outside_the_epoch_it_runs_in() {
+        let store: Arc<dyn BlockStore> = Arc::new(MemoryStore::new());
+        let genesis = crate::consensus::epochs::Epoch {
+            activation_height: 0,
+            validator_ids: vec!["v0".into()],
+            vote_keys: [("v0".to_string(), "aa".to_string())].into(),
+            attester_keys: Default::default(),
+            block_signers: ["aa".to_string()].into(),
+        };
+        let schedule = Arc::new(EpochSchedule::pinned_in(store.clone(), genesis.clone()).unwrap());
+        let book = ProposalBook::new(store.clone(), schedule);
+        store
+            .write_validator_epoch(
+                1,
+                &crate::consensus::epochs::Epoch {
+                    activation_height: 5,
+                    ..genesis
+                },
+            )
+            .unwrap();
+
+        assert!(book.is_decidable(4, 0));
+        assert!(!book.is_decidable(5, 0));
+        assert!(!book.is_decidable(4, 1));
     }
 
     struct Fixture {
@@ -946,6 +1045,7 @@ mod tests {
 
         fn reproposal_for(&self, block: &Block) -> Option<Block> {
             let qc = QuorumCertificate {
+                epoch: 0,
                 block_hash: block_hash(block),
                 round: 3,
                 phase: BftPhase::Prepare,
@@ -1019,6 +1119,7 @@ mod tests {
 
     fn commit_qc_for(block: &Block) -> QuorumCertificate {
         QuorumCertificate {
+            epoch: 0,
             block_hash: block_hash(block),
             round: 3,
             phase: BftPhase::Commit,
