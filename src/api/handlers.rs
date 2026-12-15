@@ -59,6 +59,7 @@ pub mod tsa;
 pub mod tsl;
 pub mod utilities;
 pub mod validation;
+pub mod validator_set;
 pub mod vault;
 pub mod versioned;
 pub mod wallets;

@@ -91,6 +91,7 @@ const CF_STATE_VERSIONS: &str = "state_versions";
 const META_LATEST_HEIGHT: &[u8] = b"latest_height";
 const META_ALGORITHM_QUARANTINE: &[u8] = b"algorithm_quarantine";
 const META_GENESIS_EPOCH: &[u8] = b"validator_epoch/0";
+const META_VALIDATOR_EPOCHS: &[u8] = b"valset/epoch/";
 
 const ALL_CFS: &[&str] = &[
     CF_BLOCKS,
@@ -743,6 +744,40 @@ impl BlockStore for RocksDbBlockStore {
                     .map_err(|e| StorageError::DeserializationError(e.to_string()))
             })
             .transpose()
+    }
+
+    fn write_validator_epoch(
+        &self,
+        number: u64,
+        epoch: &crate::consensus::epochs::Epoch,
+    ) -> StorageResult<()> {
+        let key = [META_VALIDATOR_EPOCHS, format!("{number:020}").as_bytes()].concat();
+        let value = serde_json::to_vec(epoch)
+            .map_err(|e| StorageError::SerializationError(e.to_string()))?;
+        self.db
+            .put_cf(&self.cf_meta()?, key, value)
+            .map_err(|e| StorageError::RocksDbError(e.to_string()))
+    }
+
+    fn validator_epochs(&self) -> StorageResult<Vec<(u64, crate::consensus::epochs::Epoch)>> {
+        let cf = self.cf_meta()?;
+        let mut epochs = Vec::new();
+        for item in self.db.prefix_iterator_cf(&cf, META_VALIDATOR_EPOCHS) {
+            let (key, value) = item.map_err(|e| StorageError::RocksDbError(e.to_string()))?;
+            let Some(number) = key.strip_prefix(META_VALIDATOR_EPOCHS) else {
+                break;
+            };
+            let number = std::str::from_utf8(number)
+                .ok()
+                .and_then(|digits| digits.parse().ok())
+                .ok_or_else(|| {
+                    StorageError::DataCorrupted(format!("validator epoch key {key:?}"))
+                })?;
+            let epoch = serde_json::from_slice(&value)
+                .map_err(|e| StorageError::DeserializationError(e.to_string()))?;
+            epochs.push((number, epoch));
+        }
+        Ok(epochs)
     }
 
     fn chain_state_digest(&self) -> StorageResult<String> {

@@ -11,7 +11,7 @@ use crate::identity::{
     civil_anchor, credential_ops, issuer_keys, operations, recovery_commitment, status_lists,
     vault_entries,
 };
-use crate::storage::errors::StorageResult;
+use crate::storage::errors::{StorageError, StorageResult};
 use crate::storage::traits::{BlockStore, Transaction, TxPayload};
 
 pub fn apply_tx_payload(store: &dyn BlockStore, tx: &Transaction) -> StorageResult<()> {
@@ -214,6 +214,10 @@ pub fn apply_tx_payload(store: &dyn BlockStore, tx: &Transaction) -> StorageResu
             order,
             crate::crypto::quarantine::MAINNET_AUTHORITY_PUBLIC_KEY,
         ),
+        Some(TxPayload::ChangeValidatorSet(signed)) => {
+            crate::consensus::set_change::apply_change(store, signed, tx.block_height)
+                .map_err(StorageError::TransactionValidationFailed)
+        }
         _ => Ok(()),
     }
 }

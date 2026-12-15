@@ -338,6 +338,13 @@ pub async fn run_bft_loop(
             }
             BftEvent::Transaction(tx) => {
                 let id = tx.id.clone();
+                if let Err(reason) = crate::consensus::set_change::refuse_switched_off(
+                    store.as_ref(),
+                    std::slice::from_ref(&tx),
+                ) {
+                    log::warn!("BFT: gossiped transaction {id} refused: {reason}");
+                    continue;
+                }
                 if let Err(reason) = tx_pool.lock().unwrap_or_else(|e| e.into_inner()).add(tx) {
                     log::debug!("BFT: gossiped transaction {id} not queued: {reason}");
                     continue;

@@ -19,6 +19,7 @@ pub mod equivocation;
 pub mod fork_choice;
 pub mod receipt;
 pub mod scheduler;
+pub mod set_change;
 pub mod slashing;
 pub mod validator;
 

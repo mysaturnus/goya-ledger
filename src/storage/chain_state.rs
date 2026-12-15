@@ -5,7 +5,7 @@ pub struct ChainStateRule {
     pub key_prefix: &'static [u8],
 }
 
-pub const CHAIN_STATE: [ChainStateRule; 13] = [
+pub const CHAIN_STATE: [ChainStateRule; 14] = [
     ChainStateRule {
         column_family: "transactions",
         key_prefix: b"",
@@ -57,6 +57,10 @@ pub const CHAIN_STATE: [ChainStateRule; 13] = [
     ChainStateRule {
         column_family: "meta",
         key_prefix: b"algorithm_quarantine",
+    },
+    ChainStateRule {
+        column_family: "meta",
+        key_prefix: b"valset/",
     },
 ];
 
