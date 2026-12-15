@@ -148,6 +148,10 @@ impl RegistryVerifier {
     pub fn in_epoch(self, epoch: u64) -> Self {
         Self { epoch, ..self }
     }
+
+    pub fn key_of(&self, validator_id: &str) -> Option<&[u8]> {
+        self.registry.get(validator_id)
+    }
 }
 
 impl SignatureVerifier for RegistryVerifier {

@@ -25,10 +25,12 @@ pub struct BlockAttestor {
 
 impl BlockAttestor {
     pub fn is_attester_at(&self, height: u64) -> bool {
+        let own_key = hex::encode(self.signer.public_key());
         self.schedule
             .anchors_at(height)
             .attester_keys
-            .contains_key(&self.validator_id)
+            .get(&self.validator_id)
+            .is_some_and(|key| key.eq_ignore_ascii_case(&own_key))
     }
 
     pub fn attest(&self, block: &Block) -> Result<BlockAttestation, String> {
@@ -518,6 +520,11 @@ mod tests {
         assert!(leaving.attest(&store.read_block(5).unwrap()).is_err());
         assert!(store.block_attestations(5).unwrap().is_empty());
         assert!(store.block_attestations(6).unwrap().is_empty());
+
+        let mut impostor = attestor("v1", store.clone());
+        impostor.schedule = leaving.schedule.clone();
+        assert!(!impostor.is_attester_at(4));
+        assert!(!impostor.is_attester_at(5));
     }
 
     #[test]

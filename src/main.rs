@@ -700,7 +700,7 @@ async fn async_main_inner() -> std::io::Result<()> {
     // (StateRequest handler reads blocks from this store).
     node_for_server.store = Some(gateway_store.clone());
     let bft_schedule = bft_enabled.as_ref().map(|validator_csv| {
-        let configured = genesis_epoch_from_env(validator_csv, signing_provider.as_ref());
+        let configured = genesis_epoch_from_env(validator_csv);
         Arc::new(
             crate::consensus::epochs::EpochSchedule::pinned_in(gateway_store.clone(), configured)
                 .unwrap_or_else(|e| panic!("FATAL: {e}")),
@@ -1425,10 +1425,7 @@ async fn async_main_inner() -> std::io::Result<()> {
     Ok(())
 }
 
-fn genesis_epoch_from_env(
-    validator_csv: &str,
-    own_signer: &dyn crate::identity::signing::SigningProvider,
-) -> crate::consensus::epochs::Epoch {
+fn genesis_epoch_from_env(validator_csv: &str) -> crate::consensus::epochs::Epoch {
     let validator_keys = std::env::var("BFT_VALIDATOR_KEYS").unwrap_or_else(|_| {
         panic!("BFT_VALIDATOR_KEYS must be set when BFT_VALIDATORS is configured. Format: id1:<hex_pk>,id2:<hex_pk>,... (ML-DSA-65 public keys, 1952 bytes each)")
     });
@@ -1438,6 +1435,11 @@ fn genesis_epoch_from_env(
     let registry =
         crate::consensus::bft::validator_registry::ValidatorRegistry::from_env_str(&validator_keys)
             .unwrap_or_else(|e| panic!("BFT_VALIDATOR_KEYS invalid: {e}"));
+    let vote_keys: std::collections::BTreeMap<String, String> = registry
+        .validator_ids()
+        .into_iter()
+        .filter_map(|id| registry.get(&id).map(|key| (id.clone(), hex::encode(key))))
+        .collect();
     crate::consensus::epochs::Epoch {
         activation_height: 0,
         validator_ids: validator_csv
@@ -1445,16 +1447,13 @@ fn genesis_epoch_from_env(
             .map(|id| id.trim().to_string())
             .filter(|id| !id.is_empty())
             .collect(),
-        vote_keys: registry
-            .validator_ids()
+        block_signers: crate::ordering::trusted_block_signers(None)
             .into_iter()
-            .filter_map(|id| registry.get(&id).map(|key| (id.clone(), hex::encode(key))))
+            .chain(vote_keys.values().cloned())
             .collect(),
+        vote_keys,
         attester_keys: crate::consensus::attestation::attester_keys_from_env_str(&attester_keys)
             .unwrap_or_else(|e| panic!("BFT_ATTESTATION_KEYS invalid: {e}"))
-            .into_iter()
-            .collect(),
-        block_signers: crate::ordering::trusted_block_signers(Some(own_signer))
             .into_iter()
             .collect(),
     }

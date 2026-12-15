@@ -60,6 +60,10 @@ struct ScheduledEpoch {
 }
 
 impl ScheduledEpoch {
+    fn verifier(&self) -> RegistryVerifier {
+        RegistryVerifier::new(Arc::new(self.anchors.validators.clone())).in_epoch(self.number)
+    }
+
     fn new(number: u64, epoch: Epoch) -> Result<Self, String> {
         let anchors = epoch.trust_anchors(number)?;
         Ok(Self {
@@ -118,8 +122,7 @@ impl EpochSchedule {
 
     pub fn admitted_signers_at(&self, height: u64) -> Vec<String> {
         let in_force = self.number_at(height);
-        let epochs = self.epochs.read().unwrap_or_else(|e| e.into_inner());
-        epochs
+        self.refreshed()
             .iter()
             .filter(|scheduled| {
                 scheduled.number == in_force || scheduled.epoch.activation_height > height
@@ -131,21 +134,31 @@ impl EpochSchedule {
     }
 
     pub fn verifier_at(&self, height: u64) -> RegistryVerifier {
-        let anchors = self.anchors_at(height);
-        RegistryVerifier::new(Arc::new(anchors.validators)).in_epoch(anchors.epoch)
+        self.scheduled_at(height).verifier()
+    }
+
+    pub fn numbered(&self, number: u64) -> Option<(Epoch, RegistryVerifier)> {
+        self.refreshed()
+            .iter()
+            .find(|scheduled| scheduled.number == number)
+            .map(|scheduled| (scheduled.epoch.clone(), scheduled.verifier()))
     }
 
     fn scheduled_at(&self, height: u64) -> ScheduledEpoch {
-        if let Err(reason) = self.read_recorded_epochs() {
-            log::warn!("epoch schedule: {reason}; using the epochs read so far");
-        }
-        let epochs = self.epochs.read().unwrap_or_else(|e| e.into_inner());
+        let epochs = self.refreshed();
         epochs
             .iter()
             .rev()
             .find(|scheduled| scheduled.epoch.activation_height <= height)
             .unwrap_or(&epochs[0])
             .clone()
+    }
+
+    fn refreshed(&self) -> std::sync::RwLockReadGuard<'_, Vec<ScheduledEpoch>> {
+        if let Err(reason) = self.read_recorded_epochs() {
+            log::warn!("epoch schedule: {reason}; using the epochs read so far");
+        }
+        self.epochs.read().unwrap_or_else(|e| e.into_inner())
     }
 
     fn read_recorded_epochs(&self) -> Result<(), String> {
