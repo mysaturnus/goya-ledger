@@ -773,7 +773,7 @@ impl BftValidator {
     }
 
     fn sign_vote(&self, phase: BftPhase, block_hash: &[u8; 32], round: u64) -> VoteMessage {
-        let payload = VoteMessage::signing_payload_v2(phase, block_hash, round, &self.id);
+        let payload = VoteMessage::signing_payload_in(0, phase, block_hash, round, &self.id);
         let sig = self.signer.sign(&payload).unwrap();
         VoteMessage {
             block_hash: *block_hash,
@@ -985,7 +985,8 @@ fn phase5_ed25519_forged_vote_rejected_by_pqc_validator() {
         phase: BftPhase::Prepare,
         voter_id: validators[0].id.clone(),
         signature: attacker_ed
-            .sign(&VoteMessage::signing_payload_v2(
+            .sign(&VoteMessage::signing_payload_in(
+                0,
                 BftPhase::Prepare,
                 &bh,
                 0,
@@ -1005,7 +1006,7 @@ fn phase5_unknown_attacker_vote_rejected() {
 
     let rogue = MlDsaSigningProvider::generate();
     let bh = round_block_hash(0);
-    let payload = VoteMessage::signing_payload_v2(BftPhase::Prepare, &bh, 0, "rogue-node");
+    let payload = VoteMessage::signing_payload_in(0, BftPhase::Prepare, &bh, 0, "rogue-node");
     let sig = rogue.sign(&payload).unwrap();
 
     let rogue_vote = VoteMessage {
@@ -1033,7 +1034,7 @@ fn phase5_forged_qc_fails_validation() {
 
     for v in &validators[1..3] {
         let attacker = SoftwareSigningProvider::generate();
-        let payload = VoteMessage::signing_payload_v2(BftPhase::Prepare, &bh, 0, &v.id);
+        let payload = VoteMessage::signing_payload_in(0, BftPhase::Prepare, &bh, 0, &v.id);
         votes.push(VoteMessage {
             block_hash: bh,
             round: 0,
@@ -1066,7 +1067,8 @@ fn phase5_consensus_proceeds_despite_attacker_injection() {
         phase: BftPhase::Prepare,
         voter_id: validators[0].id.clone(),
         signature: attacker_ed
-            .sign(&VoteMessage::signing_payload_v2(
+            .sign(&VoteMessage::signing_payload_in(
+                0,
                 BftPhase::Prepare,
                 &bh,
                 1,
@@ -1170,7 +1172,7 @@ fn phase6_proposal_with_forged_justify_qc_rejected() {
     let fake_bh = [0xAA; 32];
     let mut forged_votes = Vec::new();
     for v in &validators[..3] {
-        let payload = VoteMessage::signing_payload_v2(BftPhase::Prepare, &fake_bh, 0, &v.id);
+        let payload = VoteMessage::signing_payload_in(0, BftPhase::Prepare, &fake_bh, 0, &v.id);
         forged_votes.push(VoteMessage {
             block_hash: fake_bh,
             round: 0,
@@ -1240,7 +1242,8 @@ fn phase6_attacker_leader_round_cannot_decide_without_honest_votes() {
             if v.id == attacker_id {
                 forged_votes.push(v.sign_vote(phase, &malicious_bh, round));
             } else {
-                let payload = VoteMessage::signing_payload_v2(phase, &malicious_bh, round, &v.id);
+                let payload =
+                    VoteMessage::signing_payload_in(0, phase, &malicious_bh, round, &v.id);
                 forged_votes.push(VoteMessage {
                     block_hash: malicious_bh,
                     round,

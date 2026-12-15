@@ -15,6 +15,10 @@ pub const MIN_BFT_VALIDATORS: usize = 4;
 pub trait SignatureVerifier: Send + Sync {
     /// Verify that `signature` is a valid signature of `payload` by `voter_id`.
     fn verify(&self, voter_id: &str, payload: &[u8], signature: &[u8]) -> bool;
+
+    fn epoch(&self) -> u64 {
+        0
+    }
 }
 
 /// BFT quorum validator.
@@ -56,6 +60,10 @@ impl<V: SignatureVerifier> QuorumValidator<V> {
         Ok(())
     }
 
+    pub fn epoch(&self) -> u64 {
+        self.verifier.epoch()
+    }
+
     /// Total number of unique validators (`n`).
     pub fn total_validators(&self) -> usize {
         self.validators.len()
@@ -84,7 +92,7 @@ impl<V: SignatureVerifier> QuorumValidator<V> {
             return Err(QcError::UnknownVoter(vote.voter_id.clone()));
         }
 
-        let payload = vote.full_payload();
+        let payload = vote.payload_in(self.epoch());
         if !self
             .verifier
             .verify(&vote.voter_id, &payload, &vote.signature)
@@ -103,6 +111,12 @@ impl<V: SignatureVerifier> QuorumValidator<V> {
     /// 3. All signatures are valid
     /// 4. Number of valid, distinct votes >= `quorum_threshold()`
     pub fn validate_qc(&self, qc: &QuorumCertificate) -> Result<(), QcError> {
+        if qc.epoch != self.epoch() {
+            return Err(QcError::MismatchedEpoch {
+                expected: self.epoch(),
+                got: qc.epoch,
+            });
+        }
         let mut seen = HashSet::new();
 
         for vote in &qc.votes {

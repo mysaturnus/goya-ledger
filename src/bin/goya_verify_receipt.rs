@@ -21,6 +21,7 @@ fn check(args: &[String]) -> Result<String, String> {
     };
     let receipt = load_receipt(receipt_path)?;
     let anchors = TrustAnchors {
+        epoch: 0,
         validators: ValidatorRegistry::from_env_str(read(validator_keys_path)?.trim())
             .map_err(|e| format!("{validator_keys_path}: {e}"))?,
         attester_keys: attester_keys_from_env_str(read(attester_keys_path)?.trim())

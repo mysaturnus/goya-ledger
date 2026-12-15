@@ -77,6 +77,21 @@ const PROPOSAL_DOMAIN: &[u8] = b"GOYA-BFT-PROPOSAL-V1";
 
 const TIMEOUT_DOMAIN: &[u8] = b"GOYA-BFT-TIMEOUT-V1";
 
+const VOTE_DOMAIN_IN_EPOCH: &[u8] = b"GOYA-BFT-VOTE-V3";
+
+const PROPOSAL_DOMAIN_IN_EPOCH: &[u8] = b"GOYA-BFT-PROPOSAL-V3";
+
+const TIMEOUT_DOMAIN_IN_EPOCH: &[u8] = b"GOYA-BFT-TIMEOUT-V3";
+
+fn domain_for(epoch: u64, epoch_zero_domain: &[u8], later_epoch_domain: &[u8]) -> Vec<u8> {
+    if epoch == 0 {
+        return epoch_zero_domain.to_vec();
+    }
+    let mut domain = later_epoch_domain.to_vec();
+    domain.extend_from_slice(&epoch.to_le_bytes());
+    domain
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TimeoutVote {
     pub round: u64,
@@ -92,20 +107,23 @@ pub struct TimeoutMessage {
     pub round_certificate: Vec<TimeoutVote>,
 }
 
-pub fn timeout_signing_payload(round: u64, voter_id: &str) -> Vec<u8> {
+pub fn timeout_signing_payload(epoch: u64, round: u64, voter_id: &str) -> Vec<u8> {
     let voter_bytes = voter_id.as_bytes();
-    let mut payload = Vec::with_capacity(TIMEOUT_DOMAIN.len() + 8 + 4 + voter_bytes.len());
-    payload.extend_from_slice(TIMEOUT_DOMAIN);
+    let mut payload = domain_for(epoch, TIMEOUT_DOMAIN, TIMEOUT_DOMAIN_IN_EPOCH);
     payload.extend_from_slice(&round.to_le_bytes());
     payload.extend_from_slice(&(voter_bytes.len() as u32).to_le_bytes());
     payload.extend_from_slice(voter_bytes);
     payload
 }
 
-pub fn proposal_signing_payload(block_hash: &[u8; 32], round: u64, leader_id: &str) -> Vec<u8> {
+pub fn proposal_signing_payload(
+    epoch: u64,
+    block_hash: &[u8; 32],
+    round: u64,
+    leader_id: &str,
+) -> Vec<u8> {
     let leader_bytes = leader_id.as_bytes();
-    let mut payload = Vec::with_capacity(PROPOSAL_DOMAIN.len() + 32 + 8 + 4 + leader_bytes.len());
-    payload.extend_from_slice(PROPOSAL_DOMAIN);
+    let mut payload = domain_for(epoch, PROPOSAL_DOMAIN, PROPOSAL_DOMAIN_IN_EPOCH);
     payload.extend_from_slice(block_hash);
     payload.extend_from_slice(&round.to_le_bytes());
     payload.extend_from_slice(&(leader_bytes.len() as u32).to_le_bytes());
@@ -114,24 +132,15 @@ pub fn proposal_signing_payload(block_hash: &[u8; 32], round: u64, leader_id: &s
 }
 
 impl VoteMessage {
-    /// Construct the canonical bytes that must be signed:
-    /// `domain || phase_byte || block_hash || round_le || voter_id_len_le || voter_id`.
-    ///
-    /// Covers all vote fields to prevent:
-    /// - Cross-phase replay (phase byte)
-    /// - Cross-round replay (round)
-    /// - Cross-voter replay (voter_id)
-    /// - Cross-protocol replay (domain separator)
-    pub fn signing_payload_v2(
+    pub fn signing_payload_in(
+        epoch: u64,
         phase: BftPhase,
         block_hash: &[u8; 32],
         round: u64,
         voter_id: &str,
     ) -> Vec<u8> {
         let voter_bytes = voter_id.as_bytes();
-        let mut payload =
-            Vec::with_capacity(VOTE_DOMAIN.len() + 1 + 32 + 8 + 4 + voter_bytes.len());
-        payload.extend_from_slice(VOTE_DOMAIN);
+        let mut payload = domain_for(epoch, VOTE_DOMAIN, VOTE_DOMAIN_IN_EPOCH);
         payload.push(phase.as_byte());
         payload.extend_from_slice(block_hash);
         payload.extend_from_slice(&round.to_le_bytes());
@@ -151,9 +160,14 @@ impl VoteMessage {
         payload
     }
 
-    /// Return the v2 signing payload for this vote (includes voter_id + domain).
-    pub fn full_payload(&self) -> Vec<u8> {
-        Self::signing_payload_v2(self.phase, &self.block_hash, self.round, &self.voter_id)
+    pub fn payload_in(&self, epoch: u64) -> Vec<u8> {
+        Self::signing_payload_in(
+            epoch,
+            self.phase,
+            &self.block_hash,
+            self.round,
+            &self.voter_id,
+        )
     }
 
     /// Return the legacy signing payload for this vote.
@@ -176,6 +190,12 @@ pub struct QuorumCertificate {
     pub phase: BftPhase,
     /// Individual votes that form the quorum.
     pub votes: Vec<VoteMessage>,
+    #[serde(default, skip_serializing_if = "is_epoch_zero")]
+    pub epoch: u64,
+}
+
+fn is_epoch_zero(epoch: &u64) -> bool {
+    *epoch == 0
 }
 
 impl QuorumCertificate {
@@ -214,7 +234,12 @@ impl QuorumCertificate {
             round,
             phase,
             votes,
+            epoch: 0,
         })
+    }
+
+    pub fn in_epoch(self, epoch: u64) -> Self {
+        Self { epoch, ..self }
     }
 
     /// Number of distinct voters in this QC.
@@ -244,6 +269,8 @@ pub enum QcError {
     UnknownVoter(String),
     #[error("invalid signature from voter: {0}")]
     InvalidSignature(String),
+    #[error("certificate signed in epoch {got}, expected epoch {expected}")]
+    MismatchedEpoch { expected: u64, got: u64 },
     #[error("insufficient validators for BFT: need >= {min}, have {have}")]
     InsufficientValidators { min: usize, have: usize },
 }
@@ -310,6 +337,70 @@ mod tests {
         let v = vote(3, 7, "alice");
         let expected = VoteMessage::signing_payload(BftPhase::Prepare, &block_hash(3), 7);
         assert_eq!(v.payload(), expected);
+    }
+
+    fn epoch_zero_layout(domain: &[u8], body: &[&[u8]]) -> Vec<u8> {
+        body.iter().fold(domain.to_vec(), |mut bytes, part| {
+            bytes.extend_from_slice(part);
+            bytes
+        })
+    }
+
+    #[test]
+    fn epoch_zero_signs_the_bytes_signed_before_epochs_existed() {
+        let hash = block_hash(9);
+        let voter = "v2";
+        let length = (voter.len() as u32).to_le_bytes();
+        let round = 11u64.to_le_bytes();
+
+        assert_eq!(
+            VoteMessage::signing_payload_in(0, BftPhase::Commit, &hash, 11, voter),
+            epoch_zero_layout(
+                b"GOYA-BFT-VOTE-V1",
+                &[&[2], &hash, &round, &length, voter.as_bytes()]
+            )
+        );
+        assert_eq!(
+            proposal_signing_payload(0, &hash, 11, voter),
+            epoch_zero_layout(
+                b"GOYA-BFT-PROPOSAL-V1",
+                &[&hash, &round, &length, voter.as_bytes()]
+            )
+        );
+        assert_eq!(
+            timeout_signing_payload(0, 11, voter),
+            epoch_zero_layout(b"GOYA-BFT-TIMEOUT-V1", &[&round, &length, voter.as_bytes()])
+        );
+    }
+
+    #[test]
+    fn later_epochs_sign_their_number_under_their_own_domain() {
+        let hash = block_hash(9);
+        let epoch_one = VoteMessage::signing_payload_in(1, BftPhase::Commit, &hash, 11, "v2");
+        let epoch_two = VoteMessage::signing_payload_in(2, BftPhase::Commit, &hash, 11, "v2");
+
+        assert!(epoch_one.starts_with(b"GOYA-BFT-VOTE-V3\x01\0\0\0\0\0\0\0"));
+        assert_ne!(epoch_one, epoch_two);
+        assert!(proposal_signing_payload(1, &hash, 11, "v2").starts_with(b"GOYA-BFT-PROPOSAL-V3"));
+        assert!(timeout_signing_payload(1, 11, "v2").starts_with(b"GOYA-BFT-TIMEOUT-V3"));
+    }
+
+    #[test]
+    fn a_qc_carries_its_epoch_on_the_wire_only_from_epoch_one() {
+        let votes = vec![vote(1, 0, "alice")];
+        let epoch_zero =
+            QuorumCertificate::new(BftPhase::Prepare, block_hash(1), 0, votes).unwrap();
+        let epoch_one = epoch_zero.clone().in_epoch(1);
+
+        let zero_wire = serde_json::to_value(&epoch_zero).unwrap();
+        let one_wire = serde_json::to_value(&epoch_one).unwrap();
+
+        assert!(zero_wire.get("epoch").is_none());
+        assert_eq!(one_wire["epoch"], 1);
+        assert_eq!(
+            serde_json::from_value::<QuorumCertificate>(one_wire).unwrap(),
+            epoch_one
+        );
     }
 
     // --- QC construction ---

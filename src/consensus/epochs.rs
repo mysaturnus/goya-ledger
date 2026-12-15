@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::{Arc, RwLock};
 
 use serde::{Deserialize, Serialize};
 
@@ -16,17 +17,18 @@ pub struct Epoch {
 }
 
 impl Epoch {
-    fn trust_anchors(&self) -> Result<TrustAnchors, String> {
+    fn trust_anchors(&self, number: u64) -> Result<TrustAnchors, String> {
         let vote_keys = self
             .vote_keys
             .iter()
             .map(|(id, key)| {
                 hex::decode(key)
                     .map(|bytes| (id.clone(), bytes))
-                    .map_err(|e| format!("vote key of {id} is not hex: {e}"))
+                    .map_err(|e| format!("vote key of {id} in epoch {number} is not hex: {e}"))
             })
             .collect::<Result<_, _>>()?;
         Ok(TrustAnchors {
+            epoch: number,
             validators: ValidatorRegistry::from_map(vote_keys),
             attester_keys: self.attester_keys.clone().into_iter().collect(),
         })
@@ -50,19 +52,31 @@ impl Epoch {
     }
 }
 
+#[derive(Clone)]
+struct ScheduledEpoch {
+    number: u64,
+    epoch: Epoch,
+    anchors: TrustAnchors,
+}
+
+impl ScheduledEpoch {
+    fn new(number: u64, epoch: Epoch) -> Result<Self, String> {
+        let anchors = epoch.trust_anchors(number)?;
+        Ok(Self {
+            number,
+            epoch,
+            anchors,
+        })
+    }
+}
+
 pub struct EpochSchedule {
-    epochs: Vec<(Epoch, TrustAnchors)>,
+    store: Arc<dyn BlockStore>,
+    epochs: RwLock<Vec<ScheduledEpoch>>,
 }
 
 impl EpochSchedule {
-    pub fn starting_with(genesis: Epoch) -> Result<Self, String> {
-        let anchors = genesis.trust_anchors()?;
-        Ok(Self {
-            epochs: vec![(genesis, anchors)],
-        })
-    }
-
-    pub fn pinned_in(store: &dyn BlockStore, configured: Epoch) -> Result<Self, String> {
+    pub fn pinned_in(store: Arc<dyn BlockStore>, configured: Epoch) -> Result<Self, String> {
         let pinned = store
             .read_genesis_epoch()
             .map_err(|e| format!("reading the epoch 0 pinned in the store: {e}"))?;
@@ -78,43 +92,80 @@ impl EpochSchedule {
             }
             Some(_) => {}
         }
-        Self::starting_with(configured)
+        let schedule = Self {
+            store,
+            epochs: RwLock::new(vec![ScheduledEpoch::new(0, configured)?]),
+        };
+        schedule.read_recorded_epochs()?;
+        Ok(schedule)
     }
 
-    pub fn epoch_at(&self, height: u64) -> &Epoch {
-        &self.scheduled_at(height).0
+    pub fn epoch_at(&self, height: u64) -> Epoch {
+        self.scheduled_at(height).epoch
     }
 
-    pub fn anchors_at(&self, height: u64) -> &TrustAnchors {
-        &self.scheduled_at(height).1
+    pub fn number_at(&self, height: u64) -> u64 {
+        self.scheduled_at(height).number
+    }
+
+    pub fn anchors_at(&self, height: u64) -> TrustAnchors {
+        self.scheduled_at(height).anchors
     }
 
     pub fn block_signers_at(&self, height: u64) -> Vec<String> {
-        self.epoch_at(height)
-            .block_signers
+        self.epoch_at(height).block_signers.into_iter().collect()
+    }
+
+    pub fn admitted_signers_at(&self, height: u64) -> Vec<String> {
+        let in_force = self.number_at(height);
+        let epochs = self.epochs.read().unwrap_or_else(|e| e.into_inner());
+        epochs
             .iter()
-            .cloned()
+            .filter(|scheduled| {
+                scheduled.number == in_force || scheduled.epoch.activation_height > height
+            })
+            .flat_map(|scheduled| scheduled.epoch.block_signers.iter().cloned())
+            .collect::<BTreeSet<_>>()
+            .into_iter()
             .collect()
     }
 
     pub fn verifier_at(&self, height: u64) -> RegistryVerifier {
-        RegistryVerifier::new(std::sync::Arc::new(
-            self.anchors_at(height).validators.clone(),
-        ))
+        let anchors = self.anchors_at(height);
+        RegistryVerifier::new(Arc::new(anchors.validators)).in_epoch(anchors.epoch)
     }
 
-    fn scheduled_at(&self, height: u64) -> &(Epoch, TrustAnchors) {
-        self.epochs
+    fn scheduled_at(&self, height: u64) -> ScheduledEpoch {
+        if let Err(reason) = self.read_recorded_epochs() {
+            log::warn!("epoch schedule: {reason}; using the epochs read so far");
+        }
+        let epochs = self.epochs.read().unwrap_or_else(|e| e.into_inner());
+        epochs
             .iter()
             .rev()
-            .find(|(epoch, _)| epoch.activation_height <= height)
-            .unwrap_or(&self.epochs[0])
+            .find(|scheduled| scheduled.epoch.activation_height <= height)
+            .unwrap_or(&epochs[0])
+            .clone()
+    }
+
+    fn read_recorded_epochs(&self) -> Result<(), String> {
+        let recorded = self
+            .store
+            .validator_epochs()
+            .map_err(|e| format!("reading recorded validator epochs: {e}"))?;
+        let mut epochs = self.epochs.write().unwrap_or_else(|e| e.into_inner());
+        let known = epochs.last().map_or(0, |scheduled| scheduled.number);
+        for (number, epoch) in recorded.into_iter().filter(|(number, _)| *number > known) {
+            epochs.push(ScheduledEpoch::new(number, epoch)?);
+        }
+        Ok(())
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::consensus::bft::quorum::SignatureVerifier;
     use crate::storage::MemoryStore;
 
     fn genesis() -> Epoch {
@@ -127,34 +178,82 @@ mod tests {
         }
     }
 
+    fn replacing_v1_at(activation_height: u64) -> Epoch {
+        Epoch {
+            activation_height,
+            vote_keys: BTreeMap::from([("v0".into(), "aa".into()), ("v1".into(), "ee".into())]),
+            attester_keys: BTreeMap::from([("v0".into(), "cc".into()), ("v1".into(), "ff".into())]),
+            block_signers: BTreeSet::from(["aa".into(), "ee".into()]),
+            ..genesis()
+        }
+    }
+
+    fn store() -> Arc<dyn BlockStore> {
+        Arc::new(MemoryStore::new())
+    }
+
     #[test]
     fn every_height_resolves_to_epoch_zero() {
-        let schedule = EpochSchedule::starting_with(genesis()).unwrap();
+        let schedule = EpochSchedule::pinned_in(store(), genesis()).unwrap();
         for height in [0, 1, 182, u64::MAX] {
-            assert_eq!(schedule.epoch_at(height), &genesis());
+            assert_eq!(schedule.epoch_at(height), genesis());
+            assert_eq!(schedule.number_at(height), 0);
             assert_eq!(
                 schedule.anchors_at(height).validators.get("v1"),
                 Some(&[0xbb][..])
             );
             assert_eq!(schedule.block_signers_at(height), vec!["aa", "bb"]);
+            assert_eq!(schedule.admitted_signers_at(height), vec!["aa", "bb"]);
         }
     }
 
     #[test]
     fn first_start_pins_epoch_zero_and_restarts_must_match_it() {
-        let store = MemoryStore::new();
-        EpochSchedule::pinned_in(&store, genesis()).unwrap();
+        let store = store();
+        EpochSchedule::pinned_in(store.clone(), genesis()).unwrap();
         assert_eq!(store.read_genesis_epoch().unwrap(), Some(genesis()));
-        EpochSchedule::pinned_in(&store, genesis()).unwrap();
+        EpochSchedule::pinned_in(store.clone(), genesis()).unwrap();
 
         let mut reordered = genesis();
         reordered.validator_ids.reverse();
         let mut rekeyed = genesis();
         rekeyed.attester_keys.insert("v1".into(), "ee".into());
         for (drifted, field) in [(reordered, "validator order"), (rekeyed, "attester keys")] {
-            let refusal = EpochSchedule::pinned_in(&store, drifted).err().unwrap();
+            let refusal = EpochSchedule::pinned_in(store.clone(), drifted)
+                .err()
+                .unwrap();
             assert!(refusal.ends_with(field), "{refusal}");
         }
         assert_eq!(store.read_genesis_epoch().unwrap(), Some(genesis()));
+    }
+
+    #[test]
+    fn an_epoch_recorded_on_chain_takes_over_at_its_activation_height() {
+        let store = store();
+        let schedule = EpochSchedule::pinned_in(store.clone(), genesis()).unwrap();
+        store
+            .write_validator_epoch(1, &replacing_v1_at(10))
+            .unwrap();
+
+        assert_eq!(schedule.number_at(9), 0);
+        assert_eq!(schedule.verifier_at(9).epoch(), 0);
+        assert_eq!(schedule.number_at(10), 1);
+        assert_eq!(schedule.epoch_at(10), replacing_v1_at(10));
+        assert_eq!(schedule.anchors_at(10).epoch, 1);
+        assert_eq!(schedule.verifier_at(10).epoch(), 1);
+        assert_eq!(schedule.anchors_at(10).commit_quorum().epoch(), 1);
+        assert_eq!(schedule.block_signers_at(10), vec!["aa", "ee"]);
+    }
+
+    #[test]
+    fn a_pending_joiner_is_admitted_as_a_peer_before_its_activation() {
+        let store = store();
+        store
+            .write_validator_epoch(1, &replacing_v1_at(10))
+            .unwrap();
+        let schedule = EpochSchedule::pinned_in(store, genesis()).unwrap();
+
+        assert_eq!(schedule.admitted_signers_at(9), vec!["aa", "bb", "ee"]);
+        assert_eq!(schedule.admitted_signers_at(10), vec!["aa", "ee"]);
     }
 }

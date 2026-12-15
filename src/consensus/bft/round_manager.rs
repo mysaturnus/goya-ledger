@@ -112,6 +112,10 @@ impl<V: SignatureVerifier + Clone> RoundManager<V> {
         }
     }
 
+    pub fn epoch(&self) -> u64 {
+        self.verifier.epoch()
+    }
+
     /// Current round number.
     pub fn current_round(&self) -> u64 {
         self.current_round
@@ -416,7 +420,7 @@ impl<V: SignatureVerifier + Clone> RoundManager<V> {
         self.validators.contains(&vote.voter_id)
             && self.verifier.verify(
                 &vote.voter_id,
-                &timeout_signing_payload(vote.round, &vote.voter_id),
+                &timeout_signing_payload(self.epoch(), vote.round, &vote.voter_id),
                 &vote.signature,
             )
     }
@@ -1004,6 +1008,7 @@ mod tests {
     #[allow(dead_code)]
     fn make_precommit_qc(hash_id: u8, round: u64) -> QuorumCertificate {
         QuorumCertificate {
+            epoch: 0,
             block_hash: block_hash(hash_id),
             round,
             phase: BftPhase::PreCommit,
@@ -1018,6 +1023,7 @@ mod tests {
     #[allow(dead_code)]
     fn make_prepare_qc(hash_id: u8, round: u64) -> QuorumCertificate {
         QuorumCertificate {
+            epoch: 0,
             block_hash: block_hash(hash_id),
             round,
             phase: BftPhase::Prepare,
@@ -1585,6 +1591,7 @@ mod tests {
 
     fn forged_qc(phase: BftPhase, hash_id: u8, round: u64, voters: &[&str]) -> QuorumCertificate {
         QuorumCertificate {
+            epoch: 0,
             block_hash: block_hash(hash_id),
             round,
             phase,
@@ -1832,6 +1839,7 @@ mod timeout_certificate_tests {
             })
             .collect();
         QuorumCertificate {
+            epoch: 0,
             block_hash: [9u8; 32],
             round,
             phase: BftPhase::Prepare,

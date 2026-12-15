@@ -372,6 +372,7 @@ mod tests {
 
     fn make_qc(phase: BftPhase, hash_id: u8, round: u64) -> QuorumCertificate {
         QuorumCertificate {
+            epoch: 0,
             block_hash: block_hash(hash_id),
             round,
             phase,

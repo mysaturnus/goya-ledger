@@ -327,7 +327,7 @@ fn trusted_peer_keys(
     admission_gate: Option<&admission::AdmissionGate>,
     signing_provider: Option<&dyn crate::identity::signing::SigningProvider>,
 ) -> Vec<String> {
-    match admission_gate.map(admission::AdmissionGate::block_signers_at_tip) {
+    match admission_gate.map(admission::AdmissionGate::admitted_signers_at_tip) {
         Some(Ok(signers)) => signers,
         Some(Err(e)) => {
             log::warn!("P2P: no trusted validator keys while the local tip is unreadable: {e}");
@@ -3967,7 +3967,8 @@ mod tests {
             validator_id: "v9".into(),
             signer: SlhDsaSigningProvider::generate(),
             schedule: std::sync::Arc::new(
-                crate::consensus::epochs::EpochSchedule::starting_with(
+                crate::consensus::epochs::EpochSchedule::pinned_in(
+                    Arc::new(crate::storage::MemoryStore::new()),
                     crate::consensus::epochs::Epoch {
                         activation_height: 0,
                         validator_ids: Vec::new(),

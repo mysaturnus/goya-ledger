@@ -36,7 +36,7 @@ impl Validator {
     }
 
     fn sign_vote(&self, phase: BftPhase, block_hash: &[u8; 32], round: u64) -> VoteMessage {
-        let payload = VoteMessage::signing_payload_v2(phase, block_hash, round, &self.id);
+        let payload = VoteMessage::signing_payload_in(0, phase, block_hash, round, &self.id);
         let sig = self.signer.sign(&payload).unwrap();
         VoteMessage {
             block_hash: *block_hash,
@@ -269,7 +269,7 @@ fn s1_full_consensus_4_validators_real_mldsa65() {
 
     // Verify each signature individually.
     for vote in &qc.votes {
-        let payload = vote.full_payload();
+        let payload = vote.payload_in(0);
         assert!(
             net.verifier
                 .verify(&vote.voter_id, &payload, &vote.signature),
@@ -452,7 +452,7 @@ fn s3_one_offline_still_decides() {
 
     // Verify all signatures are real.
     for vote in &qc.votes {
-        let payload = vote.full_payload();
+        let payload = vote.payload_in(0);
         assert!(net
             .verifier
             .verify(&vote.voter_id, &payload, &vote.signature));

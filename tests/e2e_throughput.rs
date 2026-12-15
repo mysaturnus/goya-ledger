@@ -166,7 +166,7 @@ fn run_pipeline(algo: SigningAlgorithm, blocks: usize, txs_per_block: usize) -> 
         for phase in [BftPhase::Prepare, BftPhase::PreCommit, BftPhase::Commit] {
             for (i, provider) in validators.iter().enumerate().take(3) {
                 let payload =
-                    VoteMessage::signing_payload_v2(phase, &bh, block_num, &validator_ids[i]);
+                    VoteMessage::signing_payload_in(0, phase, &bh, block_num, &validator_ids[i]);
                 let sig = provider.sign(&payload).unwrap();
                 r.process(RoundEvent::Vote(VoteMessage {
                     block_hash: bh,

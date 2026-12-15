@@ -95,8 +95,8 @@ impl AdmissionGate {
         }
     }
 
-    pub fn block_signers_at_tip(&self) -> Result<Vec<String>, String> {
-        Ok(self.schedule.block_signers_at(self.latest_height()? + 1))
+    pub fn admitted_signers_at_tip(&self) -> Result<Vec<String>, String> {
+        Ok(self.schedule.admitted_signers_at(self.latest_height()? + 1))
     }
 
     pub fn admit_synced(
@@ -104,11 +104,12 @@ impl AdmissionGate {
         block: &Block,
         attestations: &[BlockAttestation],
     ) -> Result<Admission, String> {
+        let anchors = self.schedule.anchors_at(block.height);
         admit_block(
             self.store.as_ref(),
             block,
             &self.schedule.block_signers_at(block.height),
-            Some((self.schedule.anchors_at(block.height), attestations)),
+            Some((&anchors, attestations)),
         )
     }
 
@@ -230,6 +231,7 @@ mod tests {
 
     fn anchors() -> TrustAnchors {
         TrustAnchors {
+            epoch: 0,
             validators: ValidatorRegistry::from_map(
                 VALIDATORS
                     .iter()
@@ -304,7 +306,8 @@ mod tests {
                 phase: BftPhase::Commit,
                 voter_id: id.to_string(),
                 signature: keys().voters[signer]
-                    .sign(&VoteMessage::signing_payload_v2(
+                    .sign(&VoteMessage::signing_payload_in(
+                        0,
                         BftPhase::Commit,
                         &certified,
                         7,
@@ -339,7 +342,7 @@ mod tests {
         store
             .write_block(&unsigned_block(0, [0u8; 32], 1_796_000_000))
             .unwrap();
-        let schedule = EpochSchedule::starting_with(epoch_zero()).unwrap();
+        let schedule = EpochSchedule::pinned_in(store.clone(), epoch_zero()).unwrap();
         let gate = AdmissionGate::new(Arc::new(schedule), store.clone());
         (gate, store)
     }
