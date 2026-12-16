@@ -354,7 +354,16 @@ impl<V: SignatureVerifier + Clone> RoundManager<V> {
             .timeouts
             .get(&vote.voter_id)
             .is_none_or(|known| vote.round > known.round);
-        if !is_newer || !self.is_valid_timeout(vote) {
+        if !is_newer {
+            return None;
+        }
+        if let Err(e) = self.validate_timeout(vote) {
+            log::warn!(
+                "BFT: timeout from {} for round {} rejected in epoch {}: {e}",
+                vote.voter_id,
+                vote.round,
+                self.epoch()
+            );
             return None;
         }
         self.timeouts.insert(vote.voter_id.clone(), vote.clone());
@@ -435,13 +444,22 @@ impl<V: SignatureVerifier + Clone> RoundManager<V> {
         true
     }
 
-    fn is_valid_timeout(&self, vote: &TimeoutVote) -> bool {
-        self.validators.contains(&vote.voter_id)
-            && self.verifier.verify(
-                &vote.voter_id,
-                &timeout_signing_payload(self.epoch(), vote.round, &vote.voter_id),
-                &vote.signature,
-            )
+    fn validate_timeout(&self, vote: &TimeoutVote) -> Result<(), QcError> {
+        if !self.validators.contains(&vote.voter_id) {
+            return Err(QcError::UnknownVoter(vote.voter_id.clone()));
+        }
+        if !self.verifier.verify(
+            &vote.voter_id,
+            &timeout_signing_payload(self.epoch(), vote.round, &vote.voter_id),
+            &vote.signature,
+        ) {
+            return Err(QcError::InvalidSignature(vote.voter_id.clone()));
+        }
+        Ok(())
+    }
+
+    pub fn validate_vote(&self, vote: &VoteMessage) -> Result<(), QcError> {
+        QuorumValidator::new(self.validators.clone(), self.verifier.clone()).validate_vote(vote)
     }
 
     fn certified_timeout_round(&self) -> Option<u64> {

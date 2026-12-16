@@ -68,3 +68,60 @@ fn entering_an_epoch_swaps_the_set_keeps_the_round_and_honours_the_retiring_cert
     assert!(!manager.enter_justified_round(8, Some(&prepare_qc(1, 7, &["v1", "v2", "v3"]))));
     assert!(!manager.enter_justified_round(8, Some(&prepare_qc(0, 7, &["v0", "v1", "v4"]))));
 }
+
+#[derive(Clone)]
+struct SignatureIsPayloadIn(u64);
+
+impl SignatureVerifier for SignatureIsPayloadIn {
+    fn verify(&self, _voter_id: &str, payload: &[u8], signature: &[u8]) -> bool {
+        payload == signature
+    }
+
+    fn epoch(&self) -> u64 {
+        self.0
+    }
+}
+
+#[test]
+fn votes_and_timeouts_signed_in_another_epoch_or_by_a_retired_voter_are_rejected() {
+    let mut manager = RoundManager::new(
+        "v0".into(),
+        ids(&["v0", "v1", "v2", "v4"]),
+        SignatureIsPayloadIn(1),
+        RoundManagerConfig::default(),
+    );
+    manager.start();
+    let vote_signed_in = |epoch: u64, voter: &str| {
+        let mut vote = VoteMessage {
+            block_hash: [9u8; 32],
+            round: 3,
+            phase: BftPhase::Prepare,
+            voter_id: voter.into(),
+            signature: vec![],
+        };
+        vote.signature = vote.payload_in(epoch);
+        vote
+    };
+    let timeout_signed_in = |epoch: u64, voter: &str| TimeoutVote {
+        round: 3,
+        voter_id: voter.into(),
+        signature: timeout_signing_payload(epoch, 3, voter),
+    };
+
+    assert!(manager.validate_vote(&vote_signed_in(1, "v1")).is_ok());
+    assert!(matches!(
+        manager.validate_vote(&vote_signed_in(0, "v1")),
+        Err(QcError::InvalidSignature(_))
+    ));
+    assert!(matches!(
+        manager.validate_vote(&vote_signed_in(1, "v3")),
+        Err(QcError::UnknownVoter(_))
+    ));
+    assert!(manager
+        .validate_timeout(&timeout_signed_in(1, "v1"))
+        .is_ok());
+    for forged in [timeout_signed_in(0, "v2"), timeout_signed_in(1, "v3")] {
+        assert!(manager.process_timeout_vote(&forged).is_none());
+        assert!(!manager.timeouts.contains_key(&forged.voter_id));
+    }
+}
