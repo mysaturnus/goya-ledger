@@ -69,6 +69,7 @@ pub struct RoundManager<V: SignatureVerifier + Clone> {
     ancestry: Box<dyn AncestryChecker>,
     pub(crate) timeouts: HashMap<String, TimeoutVote>,
     round_certificate: Vec<TimeoutVote>,
+    previous_epoch: Option<(Vec<String>, V)>,
 }
 
 impl<V: SignatureVerifier + Clone> RoundManager<V> {
@@ -109,11 +110,25 @@ impl<V: SignatureVerifier + Clone> RoundManager<V> {
             ancestry,
             timeouts: HashMap::new(),
             round_certificate: Vec::new(),
+            previous_epoch: None,
         }
     }
 
     pub fn epoch(&self) -> u64 {
         self.verifier.epoch()
+    }
+
+    pub fn verifier(&self) -> &V {
+        &self.verifier
+    }
+
+    pub fn enter_epoch(&mut self, validators: Vec<String>, verifier: V) -> ManagerAction {
+        let retiring_validators = std::mem::replace(&mut self.validators, validators);
+        let retiring_verifier = std::mem::replace(&mut self.verifier, verifier);
+        self.previous_epoch = Some((retiring_validators, retiring_verifier));
+        self.timeouts.clear();
+        self.round_certificate.clear();
+        self.start_round(self.current_round)
     }
 
     /// Current round number.
@@ -310,9 +325,13 @@ impl<V: SignatureVerifier + Clone> RoundManager<V> {
                 });
             }
         }
-        // Validate quorum: membership, signatures, threshold.
-        let qv = QuorumValidator::new(self.validators.clone(), self.verifier.clone());
-        qv.validate_qc(qc)
+        let (validators, verifier) = self
+            .previous_epoch
+            .as_ref()
+            .filter(|(_, verifier)| verifier.epoch() == qc.epoch && qc.epoch != self.epoch())
+            .map(|(validators, verifier)| (validators, verifier))
+            .unwrap_or((&self.validators, &self.verifier));
+        QuorumValidator::new(validators.clone(), verifier.clone()).validate_qc(qc)
     }
 
     /// Handle a timeout for the current round.
@@ -1797,6 +1816,9 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+mod epoch_tests;
 
 #[cfg(test)]
 mod timeout_certificate_tests {

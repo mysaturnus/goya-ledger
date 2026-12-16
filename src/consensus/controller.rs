@@ -88,28 +88,22 @@ pub async fn run_bft_loop(
     attestor: Option<Arc<BlockAttestor>>,
 ) {
     let config = RoundManagerConfig::default();
-    let next_height = store.get_latest_height().map_or(0, |tip| tip + 1);
-    let validators = schedule.epoch_at(next_height).validator_ids;
-    let verifier = schedule.verifier_at(next_height);
-    let proposal_verifier = verifier.clone();
     if let Some(attestor) = attestor.clone() {
         seal_at_startup(attestor, node.clone());
-    }
-    if verifier.epoch() > 0 {
-        log::error!(
-            "BFT: height {next_height} belongs to epoch {}; entering a new epoch needs the epoch boundary release, consensus stays idle",
-            verifier.epoch()
-        );
-        while rx.recv().await.is_some() {}
-        return;
     }
     let mut book = ProposalBook::new(store.clone(), schedule.clone());
     let mut manager = RoundManager::with_ancestry(
         node_id.clone(),
-        validators,
-        verifier,
+        schedule.epoch_at(0).validator_ids,
+        schedule.verifier_at(0),
         config,
         Box::new(book.ancestry.clone()),
+    );
+    enter_due_epochs(&mut manager, &book, &node_id, signer.as_ref());
+    log::info!(
+        "BFT: running epoch {}; this node {}",
+        manager.epoch(),
+        membership(&manager, &node_id, signer.as_ref())
     );
     let mut pending_block: Option<Block> = None;
     // Buffer votes that arrive before the proposal for the current round.
@@ -152,6 +146,14 @@ pub async fn run_bft_loop(
                     continue;
                 }
                 _ = &mut timeout => {
+                    if enter_due_epochs(&mut manager, &book, &node_id, signer.as_ref()) {
+                        pending_block = None;
+                        early_votes.clear();
+                    }
+                    if !is_voting_member(&manager, &node_id, signer.as_ref()) {
+                        reset_timeout(&mut timeout, &manager);
+                        continue;
+                    }
                     let round = manager.current_round();
                     let vote = TimeoutVote {
                         round,
@@ -185,8 +187,19 @@ pub async fn run_bft_loop(
                 if round < manager.current_round() {
                     continue;
                 }
+                if enter_due_epochs(&mut manager, &book, &node_id, signer.as_ref()) {
+                    pending_block = None;
+                    early_votes.clear();
+                }
+                if !is_voting_member(&manager, &node_id, signer.as_ref()) {
+                    continue;
+                }
+                if !book.is_decidable(block.height, manager.epoch()) {
+                    log::warn!("BFT: rejected proposal from {leader_id} in round {round}: block {} lies outside epoch {}", block.height, manager.epoch());
+                    continue;
+                }
                 if !is_authentic_proposal(
-                    &proposal_verifier,
+                    manager.verifier(),
                     manager.leader_for_round(round),
                     round,
                     &block_hash,
@@ -217,10 +230,6 @@ pub async fn run_bft_loop(
                 }
                 if crate::mining::block_hash(&block) != block_hash {
                     log::warn!("BFT: rejected proposal from {leader_id} in round {round}: block body does not hash to {}", hex::encode(block_hash));
-                    continue;
-                }
-                if !book.is_decidable(block.height, manager.epoch()) {
-                    log::warn!("BFT: rejected proposal from {leader_id} in round {round}: block {} lies outside epoch {}", block.height, manager.epoch());
                     continue;
                 }
                 book.record(&block);
@@ -272,6 +281,9 @@ pub async fn run_bft_loop(
                 }
             }
             BftEvent::Vote(vote) => {
+                if !is_voting_member(&manager, &node_id, signer.as_ref()) {
+                    continue;
+                }
                 // Buffer votes that arrive before the proposal for this round.
                 if vote.round == manager.current_round() && pending_block.is_none() {
                     log::debug!(
@@ -312,6 +324,13 @@ pub async fn run_bft_loop(
                 }
             }
             BftEvent::Timeout(message) => {
+                if enter_due_epochs(&mut manager, &book, &node_id, signer.as_ref()) {
+                    pending_block = None;
+                    early_votes.clear();
+                }
+                if !is_voting_member(&manager, &node_id, signer.as_ref()) {
+                    continue;
+                }
                 let sender_is_behind = manager.is_behind(&message);
                 if manager.process_timeout_message(&message) {
                     enter_round_after_timeout(
@@ -346,6 +365,11 @@ pub async fn run_bft_loop(
             BftEvent::BlocksAdmitted(received) => {
                 if let Some(attestor) = attestor.clone() {
                     seal_missing(attestor, node.clone(), received);
+                }
+                if enter_due_epochs(&mut manager, &book, &node_id, signer.as_ref()) {
+                    pending_block = None;
+                    early_votes.clear();
+                    reset_timeout(&mut timeout, &manager);
                 }
             }
             BftEvent::Transaction(tx) => {
@@ -458,6 +482,51 @@ impl ProposalBook {
     }
 }
 
+fn is_voting_member(
+    manager: &RoundManager<RegistryVerifier>,
+    node_id: &str,
+    signer: &dyn SigningProvider,
+) -> bool {
+    manager.verifier().key_of(node_id) == Some(signer.public_key().as_slice())
+}
+
+fn membership(
+    manager: &RoundManager<RegistryVerifier>,
+    node_id: &str,
+    signer: &dyn SigningProvider,
+) -> &'static str {
+    if is_voting_member(manager, node_id, signer) {
+        "votes in it"
+    } else {
+        "observes it: its key is not the epoch's key for its id"
+    }
+}
+
+fn enter_due_epochs(
+    manager: &mut RoundManager<RegistryVerifier>,
+    book: &ProposalBook,
+    node_id: &str,
+    signer: &dyn SigningProvider,
+) -> bool {
+    let next_height = book.next_height();
+    let mut entered = false;
+    while book.schedule.number_at(next_height) > manager.epoch() {
+        let number = manager.epoch() + 1;
+        let Some((epoch, verifier)) = book.schedule.numbered(number) else {
+            log::error!("BFT: epoch {number} is due at height {next_height} but is not recorded");
+            break;
+        };
+        manager.enter_epoch(epoch.validator_ids, verifier);
+        log::info!(
+            "BFT: entered epoch {number} at height {next_height} after committing block {}; this node {}",
+            next_height - 1,
+            membership(manager, node_id, signer)
+        );
+        entered = true;
+    }
+    entered
+}
+
 fn certified_block(
     pending: Option<Block>,
     commit_qc: Option<&QuorumCertificate>,
@@ -532,6 +601,9 @@ async fn try_mine_and_propose(
     tx_pool: &Arc<std::sync::Mutex<TransactionPool>>,
     book: &mut ProposalBook,
 ) {
+    if !is_voting_member(manager, node_id, signer.as_ref()) {
+        return;
+    }
     let next_height = book.next_height();
     if !book.is_decidable(next_height, manager.epoch()) {
         log::warn!(
@@ -595,6 +667,7 @@ async fn advance_round(
     book: &mut ProposalBook,
 ) {
     book.forget_decided();
+    enter_due_epochs(manager, book, node_id, signer.as_ref());
     let adv = manager.advance_after_decide();
     handle_action(&adv, node, signer, node_id, manager).await;
     reset_timeout(timeout, manager);
@@ -1017,6 +1090,53 @@ mod tests {
         assert!(book.is_decidable(4, 0));
         assert!(!book.is_decidable(5, 0));
         assert!(!book.is_decidable(4, 1));
+    }
+
+    #[test]
+    fn a_node_enters_the_next_epoch_only_once_it_holds_the_block_before_activation() {
+        use crate::consensus::epochs::Epoch;
+        use crate::identity::signing::MlDsaSigningProvider;
+        let fixture = Fixture::with_genesis();
+        let store: Arc<dyn BlockStore> = fixture.store.clone();
+        let joining = MlDsaSigningProvider::generate();
+        let genesis = Epoch {
+            activation_height: 0,
+            validator_ids: vec!["v0".into(), "v1".into()],
+            vote_keys: [
+                ("v0".to_string(), "aa".to_string()),
+                ("v1".to_string(), "bb".to_string()),
+            ]
+            .into(),
+            attester_keys: Default::default(),
+            block_signers: Default::default(),
+        };
+        let schedule = Arc::new(EpochSchedule::pinned_in(store.clone(), genesis.clone()).unwrap());
+        let mut replacing = genesis.clone();
+        replacing.activation_height = 3;
+        replacing
+            .vote_keys
+            .insert("v1".into(), hex::encode(joining.public_key()));
+        store.write_validator_epoch(1, &replacing).unwrap();
+        let book = ProposalBook::new(store.clone(), schedule.clone());
+        let mut manager = RoundManager::with_ancestry(
+            "v1".into(),
+            genesis.validator_ids.clone(),
+            schedule.verifier_at(0),
+            RoundManagerConfig::default(),
+            Box::new(book.ancestry.clone()),
+        );
+        fixture.mining.mine_block("leader", vec![]).unwrap();
+
+        assert!(!enter_due_epochs(&mut manager, &book, "v1", &joining));
+        assert_eq!(manager.epoch(), 0);
+        assert!(!is_voting_member(&manager, "v1", &joining));
+
+        fixture.mining.mine_block("leader", vec![]).unwrap();
+
+        assert!(enter_due_epochs(&mut manager, &book, "v1", &joining));
+        assert_eq!(manager.epoch(), 1);
+        assert!(is_voting_member(&manager, "v1", &joining));
+        assert!(!enter_due_epochs(&mut manager, &book, "v1", &joining));
     }
 
     struct Fixture {
