@@ -300,8 +300,6 @@ async fn async_main_inner() -> std::io::Result<()> {
     let shared_rate_limits = node_arc.contract_rate_limits.clone();
     let shared_failed_peers = node_arc.failed_peers.clone();
 
-    let node_arc = Arc::new(node_arc);
-
     // Crear segunda instancia para el servidor P2P que comparte los mismos recursos
     let mut node_for_server = Node::new(
         node_address,
@@ -673,6 +671,23 @@ async fn async_main_inner() -> std::io::Result<()> {
         #[cfg(not(feature = "rocksdb-storage"))]
         Arc::new(storage::MemoryStore::new())
     };
+    let bft_schedule = bft_enabled.as_ref().map(|validator_csv| {
+        let configured = genesis_epoch_from_env(validator_csv);
+        Arc::new(
+            crate::consensus::epochs::EpochSchedule::pinned_in(gateway_store.clone(), configured)
+                .unwrap_or_else(|e| panic!("FATAL: {e}")),
+        )
+    });
+    let admission_gate = bft_schedule.as_ref().map(|schedule| {
+        Arc::new(crate::network::admission::AdmissionGate::new(
+            schedule.clone(),
+            gateway_store.clone(),
+        ))
+    });
+    node_arc.signing_provider = Some(signing_provider.clone());
+    node_arc.admission_gate = admission_gate.clone();
+    let node_arc = Arc::new(node_arc);
+
     let mut gateway = crate::gateway::Gateway::new(
         org_registry.clone(),
         policy_store.clone(),
@@ -699,18 +714,7 @@ async fn async_main_inner() -> std::io::Result<()> {
     // Wire the gateway store into the server node for pull-based state sync
     // (StateRequest handler reads blocks from this store).
     node_for_server.store = Some(gateway_store.clone());
-    let bft_schedule = bft_enabled.as_ref().map(|validator_csv| {
-        let configured = genesis_epoch_from_env(validator_csv);
-        Arc::new(
-            crate::consensus::epochs::EpochSchedule::pinned_in(gateway_store.clone(), configured)
-                .unwrap_or_else(|e| panic!("FATAL: {e}")),
-        )
-    });
-    if let Some(schedule) = &bft_schedule {
-        node_for_server.admission_gate = Some(Arc::new(
-            crate::network::admission::AdmissionGate::new(schedule.clone(), gateway_store.clone()),
-        ));
-    }
+    node_for_server.admission_gate = admission_gate;
     // Wire Raft node into the P2P server for RaftMessage handling.
     #[cfg(feature = "raft-ordering")]
     if let Some(ref raft) = shared_raft_node {
