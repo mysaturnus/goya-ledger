@@ -284,6 +284,15 @@ pub async fn run_bft_loop(
                 if !is_voting_member(&manager, &node_id, signer.as_ref()) {
                     continue;
                 }
+                if let Err(e) = manager.validate_vote(&vote) {
+                    log::warn!(
+                        "BFT: vote from {} for round {} ({:?}) rejected in epoch {}: {e}",
+                        vote.voter_id,
+                        vote.round,
+                        vote.phase,
+                        manager.epoch()
+                    );
+                }
                 // Buffer votes that arrive before the proposal for this round.
                 if vote.round == manager.current_round() && pending_block.is_none() {
                     log::debug!(
