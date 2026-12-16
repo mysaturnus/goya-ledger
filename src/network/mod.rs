@@ -2007,12 +2007,32 @@ impl Node {
     /**
      * Conecta automáticamente a los bootstrap nodes
      */
+    async fn announce_to_all_bootstrap_nodes(&self) {
+        let my_addr = self.p2p_address();
+        let peers: Vec<&String> = self
+            .bootstrap_nodes
+            .iter()
+            .filter(|address| **address != my_addr)
+            .collect();
+        let handshakes = futures::future::join_all(peers.iter().map(|address| async move {
+            self.announce_to(address).await.map_err(|e| e.to_string())
+        }))
+        .await;
+        for (address, handshake) in peers.into_iter().zip(handshakes) {
+            match handshake {
+                Ok(_) => log::info!("P2P startup handshake with {address} admitted both sides"),
+                Err(e) => log::warn!("P2P startup handshake with {address} failed: {e}"),
+            }
+        }
+    }
+
     pub async fn connect_to_bootstrap_nodes(&self) {
         if self.bootstrap_nodes.is_empty() {
             return;
         }
 
         println!("🔗 Intentando conectar a bootstrap nodes...");
+        self.announce_to_all_bootstrap_nodes().await;
         let mut connected = 0;
         let mut failed = 0;
 
@@ -3416,6 +3436,40 @@ mod tests {
             *dialer.peers.lock().unwrap(),
             HashSet::from([format!("127.0.0.1:{trusted_port}")])
         );
+    }
+
+    #[tokio::test]
+    async fn startup_handshake_admits_every_bootstrap_peer_without_waiting_on_a_silent_one() {
+        let validator = validator_key();
+        let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let (first_port, _, first_server) = spawn_p2p_server(validator.clone()).await;
+        let (second_port, _, second_server) = spawn_p2p_server(validator.clone()).await;
+        let trusted = HashSet::from([
+            format!("127.0.0.1:{first_port}"),
+            format!("127.0.0.1:{second_port}"),
+        ]);
+        let mut dialer = Node::new(
+            "127.0.0.1:0".parse().unwrap(),
+            Some("goya-testnet".into()),
+            Some(
+                std::iter::once(silent.local_addr().unwrap().to_string())
+                    .chain(trusted.iter().cloned())
+                    .collect(),
+            ),
+            None,
+        );
+        dialer.signing_provider = Some(validator);
+
+        let finished = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            dialer.announce_to_all_bootstrap_nodes(),
+        )
+        .await;
+        first_server.abort();
+        second_server.abort();
+
+        assert!(finished.is_err());
+        assert_eq!(*dialer.peers.lock().unwrap(), trusted);
     }
 
     #[tokio::test]
