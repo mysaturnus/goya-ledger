@@ -989,8 +989,6 @@ async fn async_main_inner() -> std::io::Result<()> {
     // Conectar a bootstrap nodes después de un breve delay
     if !bootstrap_nodes_clone.is_empty() {
         tokio::spawn(async move {
-            // Esperar a que el servidor esté listo
-            tokio::time::sleep(tokio::time::Duration::from_secs(2)).await;
             node_for_bootstrap.connect_to_bootstrap_nodes().await;
         });
     }
