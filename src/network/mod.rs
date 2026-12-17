@@ -218,6 +218,7 @@ pub struct Node {
     #[allow(dead_code)]
     pub address: SocketAddr,
     pub peers: Arc<Mutex<HashSet<String>>>,
+    pub peer_admissions: Arc<Mutex<HashMap<String, u64>>>,
     pub contract_manager: Option<Arc<RwLock<ContractManager>>>,
     pub checkpoint_manager: Option<Arc<Mutex<CheckpointManager>>>,
     pub transaction_validator: Option<Arc<Mutex<TransactionValidator>>>,
@@ -501,6 +502,7 @@ impl Node {
             bootstrap_nodes: bootstrap_nodes.unwrap_or_default(),
             seed_nodes: seed_nodes.unwrap_or_default(),
             failed_peers: Arc::new(Mutex::new(HashMap::new())),
+            peer_admissions: Arc::new(Mutex::new(HashMap::new())),
             tls_acceptor: None,
             tls_connector: None,
             role,
@@ -655,6 +657,7 @@ impl Node {
 
         // Clonar recursos compartidos antes del loop
         let peers = self.peers.clone();
+        let peer_admissions = self.peer_admissions.clone();
         let contract_manager = self.contract_manager.clone();
         let checkpoint_manager = self.checkpoint_manager.clone();
         let transaction_validator = self.transaction_validator.clone();
@@ -696,6 +699,7 @@ impl Node {
                 Ok((stream, peer_addr)) => {
                     println!("📡 Nueva conexión desde: {peer_addr}");
                     let peers_clone = peers.clone();
+                    let peer_admissions_clone = peer_admissions.clone();
                     let contract_manager_clone = contract_manager.clone();
                     let checkpoint_manager_clone = checkpoint_manager.clone();
                     let transaction_validator_clone = transaction_validator.clone();
@@ -737,6 +741,7 @@ impl Node {
                             boxed,
                             peer_addr,
                             peers_clone,
+                            peer_admissions_clone,
                             contract_manager_clone,
                             checkpoint_manager_clone,
                             transaction_validator_clone,
@@ -782,6 +787,7 @@ impl Node {
         mut stream: Box<dyn AsyncStream>,
         peer_addr: SocketAddr,
         peers: Arc<Mutex<HashSet<String>>>,
+        peer_admissions: Arc<Mutex<HashMap<String, u64>>>,
         contract_manager: Option<Arc<RwLock<ContractManager>>>,
         checkpoint_manager: Option<Arc<Mutex<CheckpointManager>>>,
         transaction_validator: Option<Arc<Mutex<TransactionValidator>>>,
@@ -968,7 +974,7 @@ impl Node {
                         let trusted = trusted_peer_keys(admission_gate.as_deref(), signing_provider.as_deref());
                         let proof = (signer.as_str(), *signed_at, signature.as_str());
                         if is_admissible_announcement(network_id.as_deref().unwrap_or(""), declared, proof, &trusted) {
-                            peers.lock().unwrap_or_else(|e| e.into_inner()).insert(declared.to_string());
+                            admit_peer(&peers, &peer_admissions, declared);
                             log::info!("P2P peer {declared} admitted: announcement signed by trusted key {}", &signer[..16.min(signer.len())]);
                         } else {
                             log::warn!("P2P announcement of {declared:?} from {peer_addr_str} not admitted: not signed by a trusted validator key");
@@ -1925,10 +1931,7 @@ impl Node {
             )
             .into());
         }
-        self.peers
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(address.to_string());
+        admit_peer(&self.peers, &self.peer_admissions, address);
         Ok(their_count)
     }
 
@@ -2390,25 +2393,32 @@ impl Node {
      * Limpia peers desconectados verificando su conectividad
      */
     pub async fn cleanup_disconnected_peers(&self) {
-        let peers_to_check: Vec<String> = {
+        let peers_to_check: Vec<(String, u64)> = {
             let peers_guard = self.peers.lock().unwrap_or_else(|e| e.into_inner());
-            peers_guard.iter().cloned().collect()
+            let admissions = self
+                .peer_admissions
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            peers_guard
+                .iter()
+                .map(|peer| (peer.clone(), admissions.get(peer).copied().unwrap_or(0)))
+                .collect()
         };
 
         let mut disconnected = Vec::new();
 
-        for peer_addr in peers_to_check.iter() {
-            if !self.ping_peer(peer_addr).await {
+        for (peer_addr, generation) in peers_to_check {
+            if !self.ping_peer(&peer_addr).await {
                 println!("🔌 Peer desconectado detectado: {peer_addr}");
-                disconnected.push(peer_addr.clone());
+                disconnected.push((peer_addr, generation));
             }
         }
 
-        if !disconnected.is_empty() {
-            let mut peers_guard = self.peers.lock().unwrap_or_else(|e| e.into_inner());
-            for peer in disconnected {
-                peers_guard.remove(&peer);
+        for (peer, generation) in disconnected {
+            if remove_unless_readmitted(&self.peers, &self.peer_admissions, &peer, generation) {
                 println!("🗑️  Peer removido de la lista: {peer}");
+            } else {
+                log::info!("P2P peer {peer} kept: admitted again after it was found down");
             }
         }
     }
@@ -2950,6 +2960,36 @@ fn try_enqueue_bft(
     }
 }
 
+fn admit_peer(
+    peers: &Mutex<HashSet<String>>,
+    peer_admissions: &Mutex<HashMap<String, u64>>,
+    address: &str,
+) {
+    let mut admitted = peers.lock().unwrap_or_else(|e| e.into_inner());
+    admitted.insert(address.to_string());
+    *peer_admissions
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .entry(address.to_string())
+        .or_default() += 1;
+}
+
+fn remove_unless_readmitted(
+    peers: &Mutex<HashSet<String>>,
+    peer_admissions: &Mutex<HashMap<String, u64>>,
+    address: &str,
+    generation_found_down: u64,
+) -> bool {
+    let mut admitted = peers.lock().unwrap_or_else(|e| e.into_inner());
+    let generation = peer_admissions
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(address)
+        .copied()
+        .unwrap_or(0);
+    generation == generation_found_down && admitted.remove(address)
+}
+
 fn is_admitted_source(peers: &Mutex<HashSet<String>>, source_peer: Option<&str>) -> bool {
     let Some((source_ip, _)) = source_peer.and_then(|address| address.rsplit_once(':')) else {
         return false;
@@ -3470,6 +3510,32 @@ mod tests {
 
         assert!(finished.is_err());
         assert_eq!(*dialer.peers.lock().unwrap(), trusted);
+    }
+
+    #[test]
+    fn cleanup_keeps_a_peer_admitted_again_after_it_was_found_down() {
+        let peers = Mutex::new(HashSet::new());
+        let peer_admissions = Mutex::new(HashMap::new());
+        admit_peer(&peers, &peer_admissions, "10.0.0.2:8081");
+        let found_down = peer_admissions.lock().unwrap()["10.0.0.2:8081"];
+
+        admit_peer(&peers, &peer_admissions, "10.0.0.2:8081");
+        assert!(!remove_unless_readmitted(
+            &peers,
+            &peer_admissions,
+            "10.0.0.2:8081",
+            found_down
+        ));
+        assert!(peers.lock().unwrap().contains("10.0.0.2:8081"));
+
+        let found_down_again = peer_admissions.lock().unwrap()["10.0.0.2:8081"];
+        assert!(remove_unless_readmitted(
+            &peers,
+            &peer_admissions,
+            "10.0.0.2:8081",
+            found_down_again
+        ));
+        assert!(peers.lock().unwrap().is_empty());
     }
 
     #[tokio::test]

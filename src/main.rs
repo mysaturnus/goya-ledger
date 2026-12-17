@@ -294,6 +294,7 @@ async fn async_main_inner() -> std::io::Result<()> {
 
     // Clonar los recursos compartidos antes de crear el Arc
     let shared_peers = node_arc.peers.clone();
+    let shared_peer_admissions = node_arc.peer_admissions.clone();
     let shared_contract_sync_metrics = node_arc.contract_sync_metrics.clone();
     let shared_pending_broadcasts = node_arc.pending_contract_broadcasts.clone();
     let shared_recent_receipts = node_arc.recent_contract_receipts.clone();
@@ -331,6 +332,7 @@ async fn async_main_inner() -> std::io::Result<()> {
         node_for_server.bft_tx = Some(bft_tx);
     }
     node_for_server.peers = shared_peers;
+    node_for_server.peer_admissions = shared_peer_admissions;
     node_for_server.contract_sync_metrics = shared_contract_sync_metrics;
     node_for_server.pending_contract_broadcasts = shared_pending_broadcasts;
     node_for_server.recent_contract_receipts = shared_recent_receipts;
