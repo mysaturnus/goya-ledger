@@ -1849,18 +1849,17 @@ impl Node {
         let their_count = self.announce_to(address).await?;
         println!("📡 Peer agregado en connect_to_peer: {address}");
 
-        let my_count = self
-            .store
-            .as_ref()
-            .and_then(|s| s.get_latest_height().ok())
-            .map(|h| (h + 1) as usize)
-            .unwrap_or(0);
-
-        if their_count > my_count {
-            println!(
-                "📥 Requesting state sync from {address} (them: {their_count}, us: {my_count})"
-            );
-            self.request_state_sync(address, my_count as u64).await?;
+        if let Some(store) = &self.store {
+            let my_count = store
+                .get_latest_height()
+                .map(|h| (h + 1) as usize)
+                .unwrap_or(0);
+            if their_count > my_count {
+                println!(
+                    "📥 Requesting state sync from {address} (them: {their_count}, us: {my_count})"
+                );
+                self.request_state_sync(address, my_count as u64).await?;
+            }
         }
 
         if self.contract_manager.is_some() {
