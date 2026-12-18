@@ -112,6 +112,25 @@ ensure_alarm() {
     --treat-missing-data breaching --alarm-actions "$topic" --ok-actions "$topic"
 }
 
+install_status_list_check() {
+  local url=${STATUS_LIST_URL:?set STATUS_LIST_URL to the published issuer status list}
+  printf '%s\n' "$url" | probe_ssh "sudo install -o root -g receipt-probe -m 640 /dev/stdin $PROBE_DIR/status_list_url"
+  probe_ssh "sudo install -o root -g receipt-probe -m 640 /dev/stdin $PROBE_DIR/status_list_check.py" < "$HERE/status_list_check.py"
+  probe_ssh "sudo install -m 644 /dev/stdin /etc/systemd/system/goya-status-list-check.service" < "$HERE/goya-status-list-check.service"
+  probe_ssh "sudo install -m 644 /dev/stdin /etc/systemd/system/goya-status-list-check.timer" < "$HERE/goya-status-list-check.timer"
+  probe_ssh "sudo systemctl daemon-reload && sudo systemctl enable --now goya-status-list-check.timer"
+}
+
+ensure_status_list_alarm() {
+  local topic
+  topic=$(aws_in $OPS_REGION sns create-topic --name $TOPIC --query TopicArn --output text)
+  aws_in $OPS_REGION cloudwatch put-metric-alarm --alarm-name goya-issuer-status-list \
+    --alarm-description "Goya issuer: published status list not republished (iat over 26 h or under 5 days to exp) for 2 hours, or the check itself stopped" \
+    --namespace Goya --metric-name IssuerStatusListFresh --statistic Sum --period 3600 \
+    --evaluation-periods 2 --datapoints-to-alarm 2 --threshold 1 --comparison-operator LessThanThreshold \
+    --treat-missing-data breaching --alarm-actions "$topic" --ok-actions "$topic"
+}
+
 host_of() { echo "ubuntu@$(public_ip "$1")"; }
 
 provision() {
@@ -120,6 +139,8 @@ provision() {
   authorize_validators
   install_probe
   ensure_alarm
+  install_status_list_check
+  ensure_status_list_alarm
 }
 
 "$@"
