@@ -519,8 +519,10 @@ fn enter_due_epochs(
 ) -> bool {
     let next_height = book.next_height();
     let mut entered = false;
-    while book.schedule.number_at(next_height) > manager.epoch() {
-        let number = manager.epoch() + 1;
+    while let Some(number) = crate::consensus::epochs::next_epoch_to_enter(
+        manager.epoch(),
+        book.schedule.number_at(next_height),
+    ) {
         let Some((epoch, verifier)) = book.schedule.numbered(number) else {
             log::error!("BFT: epoch {number} is due at height {next_height} but is not recorded");
             break;
@@ -1309,5 +1311,65 @@ mod tests {
 
         assert!(reproposable_block(None, &fixture.proposals, fixture.store.as_ref()).is_none());
         assert!(fixture.reproposal_for(&unknown).is_none());
+    }
+
+    fn production_part(path: &str) -> String {
+        let source = std::fs::read_to_string(format!("{}/{path}", env!("CARGO_MANIFEST_DIR")))
+            .unwrap_or_else(|e| panic!("reading {path}: {e}"));
+        let end = source
+            .find("#[cfg(test)]\nmod ")
+            .unwrap_or_else(|| panic!("{path} has no test module"));
+        source[..end].to_string()
+    }
+
+    fn function_body<'a>(source: &'a str, signature: &str) -> &'a str {
+        let start = source
+            .find(signature)
+            .unwrap_or_else(|| panic!("{signature} not found"));
+        let end = source[start..]
+            .find("\n}\n")
+            .map_or(source.len(), |end| start + end);
+        &source[start..end]
+    }
+
+    fn first_arguments(source: &str, call: &str) -> Vec<String> {
+        source
+            .match_indices(call)
+            .map(|(at, _)| {
+                let rest = &source[at + call.len()..];
+                rest[..rest.find(',').unwrap()].trim().to_string()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn votes_are_signed_only_in_the_epoch_the_node_entered() {
+        let controller = production_part("src/consensus/controller.rs");
+        let round_manager = production_part("src/consensus/bft/round_manager.rs");
+
+        assert_eq!(controller.matches(".enter_epoch(").count(), 1);
+        assert!(function_body(&controller, "fn enter_due_epochs(").contains(".enter_epoch("));
+        assert_eq!(round_manager.matches("&mut self.verifier").count(), 1);
+        assert!(!round_manager.contains("self.verifier ="));
+        assert!(function_body(&round_manager, "pub fn enter_epoch(").contains("&mut self.verifier"));
+
+        let constructions = first_arguments(&controller, "RoundManager::with_ancestry(");
+        assert_eq!(constructions.len(), 1);
+        assert!(controller.contains("schedule.verifier_at(0),\n        config,"));
+
+        let mut signed_in = first_arguments(&controller, "VoteMessage::signing_payload_in(");
+        signed_in.extend(first_arguments(
+            &controller,
+            ".sign(&proposal_signing_payload(",
+        ));
+        signed_in.extend(first_arguments(
+            &controller,
+            ".sign(&timeout_signing_payload(",
+        ));
+        assert_eq!(signed_in.len(), 5, "{signed_in:?}");
+        assert!(
+            signed_in.iter().all(|epoch| epoch == "manager.epoch()"),
+            "{signed_in:?}"
+        );
     }
 }
