@@ -270,7 +270,6 @@ async fn async_main_inner() -> std::io::Result<()> {
         Some(bootstrap_nodes.clone()),
         Some(seed_nodes.clone()),
     );
-    node_arc.set_contract_manager(contract_manager.clone());
     if let Some(ref checkpoint_mgr) = checkpoint_manager {
         node_arc.set_checkpoint_manager(checkpoint_mgr.clone());
     }
@@ -295,10 +294,6 @@ async fn async_main_inner() -> std::io::Result<()> {
     // Clonar los recursos compartidos antes de crear el Arc
     let shared_peers = node_arc.peers.clone();
     let shared_peer_admissions = node_arc.peer_admissions.clone();
-    let shared_contract_sync_metrics = node_arc.contract_sync_metrics.clone();
-    let shared_pending_broadcasts = node_arc.pending_contract_broadcasts.clone();
-    let shared_recent_receipts = node_arc.recent_contract_receipts.clone();
-    let shared_rate_limits = node_arc.contract_rate_limits.clone();
     let shared_failed_peers = node_arc.failed_peers.clone();
 
     // Crear segunda instancia para el servidor P2P que comparte los mismos recursos
@@ -308,7 +303,6 @@ async fn async_main_inner() -> std::io::Result<()> {
         Some(bootstrap_nodes.clone()),
         Some(seed_nodes.clone()),
     );
-    node_for_server.set_contract_manager(contract_manager.clone());
     if let Some(ref checkpoint_mgr) = checkpoint_manager {
         node_for_server.set_checkpoint_manager(checkpoint_mgr.clone());
     }
@@ -333,10 +327,6 @@ async fn async_main_inner() -> std::io::Result<()> {
     }
     node_for_server.peers = shared_peers;
     node_for_server.peer_admissions = shared_peer_admissions;
-    node_for_server.contract_sync_metrics = shared_contract_sync_metrics;
-    node_for_server.pending_contract_broadcasts = shared_pending_broadcasts;
-    node_for_server.recent_contract_receipts = shared_recent_receipts;
-    node_for_server.contract_rate_limits = shared_rate_limits;
     node_for_server.failed_peers = shared_failed_peers;
 
     // Crear StakingManager

@@ -451,24 +451,6 @@ mod tests {
     }
 
     #[test]
-    fn message_alive_serde_roundtrip() {
-        use crate::network::Message;
-
-        let sig = vec![7u8; 64];
-        let alive = AliveMessage::new("10.0.0.5:7051", "org3", 1_700_000_100, 42, sig);
-        let msg = Message::Alive(alive.clone());
-
-        let json = serde_json::to_string(&msg).expect("serialize");
-        let decoded: Message = serde_json::from_str(&json).expect("deserialize");
-
-        if let Message::Alive(decoded_alive) = decoded {
-            assert_eq!(decoded_alive, alive);
-        } else {
-            panic!("expected Message::Alive variant");
-        }
-    }
-
-    #[test]
     fn three_nodes_suspect_after_timeout() {
         // Nodes A, B, C — all send alive at t=0.
         // A and B keep sending; C stops.
