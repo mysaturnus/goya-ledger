@@ -185,9 +185,13 @@ pub fn in_force<T>(epochs: &[T], height: u64, activation_height: impl Fn(&T) -> 
         .unwrap_or(&epochs[0])
 }
 
+pub fn next_epoch_to_enter(current: u64, in_force: u64) -> Option<u64> {
+    (in_force > current).then(|| current + 1)
+}
+
 #[cfg(kani)]
 mod proofs {
-    use super::{height_after, in_force};
+    use super::{height_after, in_force, next_epoch_to_enter};
 
     const EPOCHS: usize = 4;
 
@@ -238,6 +242,81 @@ mod proofs {
         kani::assume(number < EPOCHS);
         if committed(tip, activations[number].saturating_sub(1)) && tip.is_some() {
             assert!(due_epoch(&activations, height_after(tip)) >= number);
+        }
+    }
+
+    fn run_the_entry_loop(
+        start: u64,
+        in_force: u64,
+        next: impl Fn(u64, u64) -> Option<u64>,
+        on_entry: impl Fn(u64, u64),
+    ) -> u64 {
+        let mut current = start;
+        for _ in 0..EPOCHS {
+            let Some(number) = next(current, in_force) else {
+                break;
+            };
+            on_entry(current, number);
+            current = number;
+        }
+        current
+    }
+
+    #[kani::proof]
+    #[kani::unwind(6)]
+    fn the_entry_loop_steps_one_epoch_at_a_time_up_to_the_one_in_force() {
+        let activations = any_schedule();
+        let tip = any_committed_tip();
+        let in_force = due_epoch(&activations, height_after(tip)) as u64;
+        let start: u64 = kani::any();
+        kani::assume(start < EPOCHS as u64);
+        let reached =
+            run_the_entry_loop(start, in_force, next_epoch_to_enter, |current, number| {
+                assert_eq!(number, current + 1);
+                assert!(number <= in_force);
+                assert!(committed(tip, activations[number as usize] - 1));
+            });
+        assert_eq!(reached, start.max(in_force));
+    }
+
+    #[kani::proof]
+    #[kani::unwind(6)]
+    #[kani::should_panic]
+    fn an_entry_loop_without_the_check_enters_too_early() {
+        let activations = any_schedule();
+        let tip = any_committed_tip();
+        let in_force = due_epoch(&activations, height_after(tip)) as u64;
+        let last = EPOCHS as u64 - 1;
+        let unchecked = |current: u64, _in_force: u64| (current < last).then(|| current + 1);
+        run_the_entry_loop(0, in_force, unchecked, |_, number| {
+            assert!(committed(tip, activations[number as usize] - 1));
+        });
+    }
+
+    #[kani::proof]
+    #[kani::unwind(6)]
+    fn a_height_is_decidable_only_inside_its_epoch() {
+        let activations = any_schedule();
+        let height: u64 = kani::any();
+        let epoch = due_epoch(&activations, height);
+        assert!(activations[epoch] <= height);
+        if epoch + 1 < EPOCHS {
+            assert!(height < activations[epoch + 1]);
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(6)]
+    fn a_vote_in_an_epoch_needs_the_block_before_its_activation() {
+        let activations = any_schedule();
+        let tip = any_committed_tip();
+        let in_force = due_epoch(&activations, height_after(tip)) as u64;
+        let epoch = run_the_entry_loop(0, in_force, next_epoch_to_enter, |_, _| {}) as usize;
+        let height: u64 = kani::any();
+        kani::assume(due_epoch(&activations, height) == epoch);
+        assert!(activations[epoch] <= height);
+        if epoch > 0 {
+            assert!(committed(tip, activations[epoch] - 1));
         }
     }
 
