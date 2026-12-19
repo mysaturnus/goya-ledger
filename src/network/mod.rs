@@ -15,7 +15,7 @@ type RaftNodeHandle = Option<Arc<()>>; // Arc<()> is not Copy, so .clone() is va
 // Standard library
 use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex};
 
 // External crates
 use rustls::pki_types::ServerName;
@@ -28,7 +28,6 @@ use tokio_rustls::{TlsAcceptor, TlsConnector};
 use crate::checkpoint::CheckpointManager;
 use crate::network_security::NetworkSecurityManager;
 use crate::ordering::NodeRole;
-use crate::smart_contracts::{ContractManager, SmartContract};
 use crate::transaction_validation::TransactionValidator;
 
 // ── Configurable buffer sizes (env var override) ─────────────────────────────
@@ -76,14 +75,6 @@ pub enum Message {
         #[serde(default)]
         signature: String,
     },
-    // Mensajes de contratos
-    GetContracts,
-    GetContractsSince {
-        timestamp: u64,
-    },
-    Contracts(Vec<SmartContract>),
-    NewContract(SmartContract),
-    UpdateContract(SmartContract),
     /// Peer sends an endorsed transaction to the orderer.
     SubmitTransaction(crate::storage::traits::Transaction),
     /// Orderer broadcasts an ordered block to peers.
@@ -178,11 +169,6 @@ impl Message {
             Message::GetPeers => "GetPeers",
             Message::Peers(_) => "Peers",
             Message::Version { .. } => "Version",
-            Message::GetContracts => "GetContracts",
-            Message::GetContractsSince { .. } => "GetContractsSince",
-            Message::Contracts(_) => "Contracts",
-            Message::NewContract(_) => "NewContract",
-            Message::UpdateContract(_) => "UpdateContract",
             Message::SubmitTransaction(_) => "SubmitTransaction",
             Message::OrderedBlock(_) => "OrderedBlock",
             Message::RaftMessage(_) => "RaftMessage",
@@ -205,30 +191,15 @@ impl Message {
 /**
  * Nodo en la red P2P
  */
-/**
- * Métricas de sincronización de contratos
- */
-#[derive(Debug, Clone, Default)]
-pub struct ContractSyncMetrics {
-    pub last_sync_timestamp: u64,
-}
-
 #[derive(Clone)]
 pub struct Node {
     #[allow(dead_code)]
     pub address: SocketAddr,
     pub peers: Arc<Mutex<HashSet<String>>>,
     pub peer_admissions: Arc<Mutex<HashMap<String, u64>>>,
-    pub contract_manager: Option<Arc<RwLock<ContractManager>>>,
     pub checkpoint_manager: Option<Arc<Mutex<CheckpointManager>>>,
     pub transaction_validator: Option<Arc<Mutex<TransactionValidator>>>,
     pub listening: bool,
-    pub contract_sync_metrics: Arc<Mutex<HashMap<String, ContractSyncMetrics>>>,
-    pub pending_contract_broadcasts: Arc<Mutex<Vec<(String, SmartContract)>>>,
-    // Tracking de contratos recibidos recientemente para prevenir loops
-    pub recent_contract_receipts: Arc<Mutex<HashMap<String, (u64, String)>>>, // (contract_address, timestamp, source_peer)
-    // Rate limiting para contratos por peer
-    pub contract_rate_limits: Arc<Mutex<HashMap<String, (u64, usize)>>>, // (peer_address, (timestamp, count))
     // Network ID para separar testnet/mainnet
     pub network_id: String,
     // Bootstrap nodes para auto-conexión
@@ -490,14 +461,9 @@ impl Node {
         Node {
             address,
             peers: Arc::new(Mutex::new(HashSet::new())),
-            contract_manager: None,
             checkpoint_manager: None,
             transaction_validator: None,
             listening: false,
-            contract_sync_metrics: Arc::new(Mutex::new(HashMap::new())),
-            pending_contract_broadcasts: Arc::new(Mutex::new(Vec::new())),
-            recent_contract_receipts: Arc::new(Mutex::new(HashMap::new())),
-            contract_rate_limits: Arc::new(Mutex::new(HashMap::new())),
             network_id: network_id.unwrap_or_else(|| "mainnet".to_string()),
             bootstrap_nodes: bootstrap_nodes.unwrap_or_default(),
             seed_nodes: seed_nodes.unwrap_or_default(),
@@ -534,13 +500,6 @@ impl Node {
         self.announce_address
             .clone()
             .unwrap_or_else(|| self.address.to_string())
-    }
-
-    /**
-     * Configura el contract manager para el nodo
-     */
-    pub fn set_contract_manager(&mut self, contract_manager: Arc<RwLock<ContractManager>>) {
-        self.contract_manager = Some(contract_manager);
     }
 
     /**
@@ -658,13 +617,9 @@ impl Node {
         // Clonar recursos compartidos antes del loop
         let peers = self.peers.clone();
         let peer_admissions = self.peer_admissions.clone();
-        let contract_manager = self.contract_manager.clone();
         let checkpoint_manager = self.checkpoint_manager.clone();
         let transaction_validator = self.transaction_validator.clone();
         let my_p2p_address = self.p2p_address();
-        let recent_receipts = self.recent_contract_receipts.clone();
-        let rate_limits = self.contract_rate_limits.clone();
-        let pending_broadcasts = self.pending_contract_broadcasts.clone();
         let network_id = self.network_id.clone();
         let tls_acceptor = self.tls_acceptor.clone();
         let role = self.role;
@@ -700,13 +655,9 @@ impl Node {
                     println!("📡 Nueva conexión desde: {peer_addr}");
                     let peers_clone = peers.clone();
                     let peer_admissions_clone = peer_admissions.clone();
-                    let contract_manager_clone = contract_manager.clone();
                     let checkpoint_manager_clone = checkpoint_manager.clone();
                     let transaction_validator_clone = transaction_validator.clone();
                     let my_p2p_address_clone = my_p2p_address.clone();
-                    let recent_receipts_clone = recent_receipts.clone();
-                    let rate_limits_clone = rate_limits.clone();
-                    let pending_broadcasts_clone = pending_broadcasts.clone();
                     let network_id_clone = network_id.clone();
                     let tls_acceptor_clone = tls_acceptor.clone();
                     let ordering_service_clone = ordering_service.clone();
@@ -742,13 +693,9 @@ impl Node {
                             peer_addr,
                             peers_clone,
                             peer_admissions_clone,
-                            contract_manager_clone,
                             checkpoint_manager_clone,
                             transaction_validator_clone,
                             Some(my_p2p_address_clone),
-                            recent_receipts_clone,
-                            rate_limits_clone,
-                            pending_broadcasts_clone,
                             Some(network_id_clone),
                             role,
                             ordering_service_clone,
@@ -788,13 +735,9 @@ impl Node {
         peer_addr: SocketAddr,
         peers: Arc<Mutex<HashSet<String>>>,
         peer_admissions: Arc<Mutex<HashMap<String, u64>>>,
-        contract_manager: Option<Arc<RwLock<ContractManager>>>,
         checkpoint_manager: Option<Arc<Mutex<CheckpointManager>>>,
         transaction_validator: Option<Arc<Mutex<TransactionValidator>>>,
         my_p2p_address: Option<String>,
-        recent_receipts: Arc<Mutex<HashMap<String, (u64, String)>>>,
-        rate_limits: Arc<Mutex<HashMap<String, (u64, usize)>>>,
-        pending_broadcasts: Arc<Mutex<Vec<(String, SmartContract)>>>,
         network_id: Option<String>,
         role: NodeRole,
         ordering_service: Option<Arc<crate::ordering::service::OrderingService>>,
@@ -831,32 +774,6 @@ impl Node {
             }
         }
 
-        // Limpiar rate limit antiguo (más de 1 minuto)
-        {
-            let now = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_secs();
-            let mut limits = rate_limits.lock().unwrap_or_else(|e| e.into_inner());
-            limits.retain(|_, (ts, _)| now - *ts < 60);
-        }
-
-        // Procesar contratos pendientes para este peer
-        {
-            let mut pending = pending_broadcasts.lock().unwrap_or_else(|e| e.into_inner());
-            let mut to_remove = Vec::new();
-            for (i, (peer, _contract)) in pending.iter().enumerate() {
-                if peer == &peer_addr_str {
-                    // Marcar para remover (el contrato ya fue procesado)
-                    to_remove.push(i);
-                }
-            }
-            // Remover en orden inverso para mantener índices válidos
-            for i in to_remove.into_iter().rev() {
-                pending.remove(i);
-            }
-        }
-
         let connection_result: Result<(), Box<dyn std::error::Error>> = async {
         let mut accum = Vec::new();
         loop {
@@ -874,13 +791,10 @@ impl Node {
                         let _ = Self::process_message(
                             message,
                             &peers,
-                            contract_manager.clone(),
                             checkpoint_manager.clone(),
                             transaction_validator.clone(),
                             my_p2p_address.clone(),
                             Some(peer_addr_str.clone()),
-                            recent_receipts.clone(),
-                            rate_limits.clone(),
                             network_id.clone(),
                             role,
                             ordering_service.clone(),
@@ -986,13 +900,10 @@ impl Node {
                 let response = Self::process_message(
                     message,
                     &peers,
-                    contract_manager.clone(),
                     checkpoint_manager.clone(),
                     transaction_validator.clone(),
                     my_p2p_address.clone(),
                     Some(peer_addr_str.clone()),
-                    recent_receipts.clone(),
-                    rate_limits.clone(),
                     network_id.clone(),
                     role,
                     ordering_service.clone(),
@@ -1054,13 +965,10 @@ impl Node {
     pub(crate) async fn process_message(
         message: Message,
         peers: &Arc<Mutex<HashSet<String>>>,
-        contract_manager: Option<Arc<RwLock<ContractManager>>>,
         _checkpoint_manager: Option<Arc<Mutex<CheckpointManager>>>,
         _transaction_validator: Option<Arc<Mutex<TransactionValidator>>>,
         my_p2p_address: Option<String>,
         source_peer: Option<String>,
-        recent_receipts: Arc<Mutex<HashMap<String, (u64, String)>>>,
-        rate_limits: Arc<Mutex<HashMap<String, (u64, usize)>>>,
         network_id: Option<String>,
         role: NodeRole,
         ordering_service: Option<Arc<crate::ordering::service::OrderingService>>,
@@ -1123,311 +1031,6 @@ impl Node {
             }
 
             Message::Pong => Ok(None),
-
-            // Mensajes de contratos
-            Message::GetContracts => {
-                if let Some(cm) = &contract_manager {
-                    let cm_guard = cm.read().unwrap_or_else(|e| e.into_inner());
-                    let contracts: Vec<SmartContract> = cm_guard
-                        .get_all_contracts()
-                        .iter()
-                        .map(|c| (*c).clone())
-                        .collect();
-                    Ok(Some(Message::Contracts(contracts)))
-                } else {
-                    Ok(Some(Message::Contracts(Vec::new())))
-                }
-            }
-
-            Message::GetContractsSince { timestamp } => {
-                if let Some(cm) = &contract_manager {
-                    let cm_guard = cm.read().unwrap_or_else(|e| e.into_inner());
-                    let contracts: Vec<SmartContract> = cm_guard
-                        .get_all_contracts()
-                        .iter()
-                        .filter(|c| {
-                            c.updated_at > timestamp
-                                || (c.updated_at == timestamp && c.update_sequence > 0)
-                        })
-                        .map(|c| (*c).clone())
-                        .collect();
-                    Ok(Some(Message::Contracts(contracts)))
-                } else {
-                    Ok(Some(Message::Contracts(Vec::new())))
-                }
-            }
-
-            Message::Contracts(contracts) => {
-                if let Some(cm) = &contract_manager {
-                    let mut cm_guard = cm.write().unwrap_or_else(|e| e.into_inner());
-                    let mut synced = 0;
-                    let mut errors = 0;
-
-                    for contract in contracts {
-                        // Validar integridad del contrato
-                        if !contract.validate_integrity() {
-                            eprintln!(
-                                "⚠️  Contrato recibido tiene hash de integridad inválido: {}",
-                                contract.address
-                            );
-                            errors += 1;
-                            continue;
-                        }
-
-                        // Verificar si el contrato ya existe
-                        if cm_guard.get_contract(&contract.address).is_none() {
-                            // Contrato nuevo, agregarlo
-                            if cm_guard.deploy_contract(contract.clone()).is_ok() {
-                                synced += 1;
-                            }
-                        } else {
-                            // Contrato existe, verificar si necesita actualización
-                            if let Some(existing) = cm_guard.get_contract(&contract.address) {
-                                // Validar que el owner no haya cambiado ilegalmente
-                                if contract.owner != existing.owner {
-                                    eprintln!("⚠️  Intento de actualizar contrato con owner diferente rechazado: {}", contract.address);
-                                    errors += 1;
-                                    continue;
-                                }
-
-                                // Comparar por updated_at y update_sequence para resolver race conditions
-                                let should_update = contract.updated_at > existing.updated_at
-                                    || (contract.updated_at == existing.updated_at
-                                        && contract.update_sequence > existing.update_sequence);
-
-                                if should_update {
-                                    // Actualizar el contrato
-                                    if let Some(existing_mut) =
-                                        cm_guard.get_contract_mut(&contract.address)
-                                    {
-                                        *existing_mut = contract.clone();
-                                        synced += 1;
-                                    }
-                                }
-                            }
-                        }
-                    }
-
-                    if synced > 0 {
-                        println!("✅ {synced} contratos sincronizados desde peer");
-                    }
-                    if errors > 0 {
-                        println!("⚠️  {errors} contratos rechazados por validación");
-                    }
-                }
-                Ok(None)
-            }
-
-            Message::NewContract(contract) => {
-                // Validar tamaño del contrato (máximo 1MB)
-                let contract_size = serde_json::to_string(&contract).unwrap_or_default().len();
-                if contract_size > 1_000_000 {
-                    eprintln!(
-                        "⚠️  Contrato recibido excede tamaño máximo ({} bytes): {}",
-                        contract_size, contract.address
-                    );
-                    return Ok(None);
-                }
-
-                // Rate limiting: máximo 10 contratos por minuto por peer
-                if let Some(ref peer) = source_peer {
-                    let now = std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .unwrap()
-                        .as_secs();
-                    let mut limits = rate_limits.lock().unwrap_or_else(|e| e.into_inner());
-                    let (last_ts, count) = limits.entry(peer.clone()).or_insert((now, 0));
-
-                    if now - *last_ts < 60 {
-                        if *count >= 10 {
-                            eprintln!("⚠️  Rate limit excedido para peer {peer}: {count} contratos en último minuto");
-                            return Ok(None);
-                        }
-                        *count += 1;
-                    } else {
-                        *last_ts = now;
-                        *count = 1;
-                    }
-                }
-
-                // Prevenir loops: verificar si recibimos este contrato recientemente del mismo peer
-                if let Some(ref peer) = source_peer {
-                    let now = std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .unwrap()
-                        .as_secs();
-                    let mut receipts = recent_receipts.lock().unwrap_or_else(|e| e.into_inner());
-
-                    // Limpiar entradas antiguas (más de 5 minutos)
-                    receipts.retain(|_, (ts, _)| now - *ts < 300);
-
-                    if let Some((ts, prev_peer)) = receipts.get(&contract.address) {
-                        if *prev_peer == *peer && now - *ts < 60 {
-                            println!("ℹ️  Contrato {} recibido recientemente del mismo peer {}, ignorando para prevenir loop", contract.address, peer);
-                            return Ok(None);
-                        }
-                    }
-
-                    receipts.insert(contract.address.clone(), (now, peer.clone()));
-                }
-
-                if let Some(cm) = &contract_manager {
-                    // Validar integridad del contrato
-                    if !contract.validate_integrity() {
-                        eprintln!(
-                            "⚠️  Contrato recibido tiene hash de integridad inválido: {}",
-                            contract.address
-                        );
-                        return Ok(None);
-                    }
-
-                    let mut cm_guard = cm.write().unwrap_or_else(|e| e.into_inner());
-
-                    // Verificar si el contrato ya existe
-                    if cm_guard.get_contract(&contract.address).is_none() {
-                        // Contrato nuevo, agregarlo
-                        if cm_guard.deploy_contract(contract.clone()).is_ok() {
-                            println!(
-                                "✅ Nuevo contrato recibido y agregado: {} ({})",
-                                contract.name, contract.address
-                            );
-                        } else {
-                            println!("⚠️  Error al agregar contrato recibido");
-                        }
-                    } else {
-                        println!("ℹ️  Contrato ya existe en nuestra red");
-                    }
-                }
-                Ok(None)
-            }
-
-            Message::UpdateContract(contract) => {
-                println!(
-                    "📥 Mensaje UpdateContract recibido para contrato: {} ({})",
-                    contract.name, contract.address
-                );
-
-                // Validar tamaño del contrato (máximo 1MB)
-                let contract_size = serde_json::to_string(&contract).unwrap_or_default().len();
-                if contract_size > 1_000_000 {
-                    eprintln!(
-                        "⚠️  Actualización de contrato excede tamaño máximo ({} bytes): {}",
-                        contract_size, contract.address
-                    );
-                    return Ok(None);
-                }
-
-                // Rate limiting: máximo 20 actualizaciones por minuto por peer
-                if let Some(ref peer) = source_peer {
-                    let now = std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .unwrap()
-                        .as_secs();
-                    let mut limits = rate_limits.lock().unwrap_or_else(|e| e.into_inner());
-                    let (last_ts, count) = limits.entry(peer.clone()).or_insert((now, 0));
-
-                    if now - *last_ts < 60 {
-                        if *count >= 20 {
-                            eprintln!("⚠️  Rate limit excedido para peer {peer}: {count} actualizaciones en último minuto");
-                            return Ok(None);
-                        }
-                        *count += 1;
-                    } else {
-                        *last_ts = now;
-                        *count = 1;
-                    }
-                }
-
-                // Prevenir loops: verificar si recibimos esta actualización recientemente del mismo peer
-                if let Some(ref peer) = source_peer {
-                    let now = std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .unwrap()
-                        .as_secs();
-                    let mut receipts = recent_receipts.lock().unwrap_or_else(|e| e.into_inner());
-
-                    // Limpiar entradas antiguas (más de 5 minutos)
-                    receipts.retain(|_, (ts, _)| now - *ts < 300);
-
-                    let receipt_key = format!(
-                        "{}:{}:{}",
-                        contract.address, contract.updated_at, contract.update_sequence
-                    );
-                    if let Some((ts, prev_peer)) = receipts.get(&receipt_key) {
-                        if *prev_peer == *peer && now - *ts < 30 {
-                            println!("ℹ️  Actualización de contrato {} recibida recientemente del mismo peer {}, ignorando para prevenir loop", contract.address, peer);
-                            return Ok(None);
-                        }
-                    }
-
-                    receipts.insert(receipt_key, (now, peer.clone()));
-                }
-
-                if let Some(cm) = &contract_manager {
-                    // Validar integridad del contrato
-                    if !contract.validate_integrity() {
-                        eprintln!(
-                            "⚠️  Contrato recibido tiene hash de integridad inválido: {}",
-                            contract.address
-                        );
-                        return Ok(None);
-                    }
-
-                    let mut cm_guard = cm.write().unwrap_or_else(|e| e.into_inner());
-
-                    if let Some(existing_mut) = cm_guard.get_contract_mut(&contract.address) {
-                        // Validar que el owner no haya cambiado ilegalmente
-                        if contract.owner != existing_mut.owner {
-                            eprintln!("⚠️  Intento de actualizar contrato con owner diferente rechazado: {}", contract.address);
-                            return Ok(None);
-                        }
-
-                        // Comparar por updated_at y update_sequence para resolver race conditions
-                        let should_update = contract.updated_at > existing_mut.updated_at
-                            || (contract.updated_at == existing_mut.updated_at
-                                && contract.update_sequence > existing_mut.update_sequence);
-
-                        println!("🔍 Comparando actualización: nuestro updated_at={}, sequence={}, recibido updated_at={}, sequence={}, should_update={}", 
-                            existing_mut.updated_at, existing_mut.update_sequence,
-                            contract.updated_at, contract.update_sequence, should_update);
-
-                        if should_update {
-                            let old_balance = existing_mut.get_balance(
-                                contract
-                                    .state
-                                    .balances
-                                    .keys()
-                                    .next()
-                                    .unwrap_or(&String::new()),
-                            );
-                            *existing_mut = contract.clone();
-                            let new_balance = existing_mut.get_balance(
-                                contract
-                                    .state
-                                    .balances
-                                    .keys()
-                                    .next()
-                                    .unwrap_or(&String::new()),
-                            );
-
-                            println!("✅ Contrato actualizado desde peer: {} ({}), balance cambió de {} a {}", 
-                                contract.name, contract.address, old_balance, new_balance);
-                        } else {
-                            println!("ℹ️  Contrato recibido es más antiguo o igual, ignorando actualización");
-                        }
-                    } else {
-                        // Contrato no existe, agregarlo como nuevo (validar integridad ya hecho arriba)
-                        println!("ℹ️  Contrato no existe localmente, agregándolo como nuevo");
-                        if cm_guard.deploy_contract(contract.clone()).is_ok() {
-                            println!(
-                                "✅ Contrato recibido (no existía) y agregado: {} ({})",
-                                contract.name, contract.address
-                            );
-                        }
-                    }
-                }
-                Ok(None)
-            }
 
             Message::SubmitTransaction(tx) => {
                 if !is_admitted_source(peers, source_peer.as_deref()) {
@@ -1876,13 +1479,6 @@ impl Node {
                     "📥 Requesting state sync from {address} (them: {their_count}, us: {my_count})"
                 );
                 self.request_state_sync(address, my_count as u64).await?;
-            }
-        }
-
-        if self.contract_manager.is_some() {
-            println!("📋 Sincronizando contratos desde {address}...");
-            if let Err(e) = self.request_contracts(address).await {
-                eprintln!("⚠️  Error sincronizando contratos desde {address}: {e}");
             }
         }
 
@@ -2544,310 +2140,6 @@ impl Node {
             .await;
     }
 
-    /**
-     * Solicita contratos a un peer (sincronización completa)
-     */
-    pub async fn request_contracts(&self, address: &str) -> Result<(), Box<dyn std::error::Error>> {
-        let start_time = std::time::Instant::now();
-        let mut stream = self.open_stream(address).await.map_err(|e| {
-            Box::new(std::io::Error::other(e.to_string())) as Box<dyn std::error::Error>
-        })?;
-
-        // Intentar sincronización incremental primero
-        let last_sync = {
-            let metrics = self
-                .contract_sync_metrics
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            metrics
-                .get(address)
-                .map(|m| m.last_sync_timestamp)
-                .unwrap_or(0)
-        };
-
-        let get_contracts_msg = if last_sync > 0 {
-            Message::GetContractsSince {
-                timestamp: last_sync,
-            }
-        } else {
-            Message::GetContracts
-        };
-
-        let msg_json = serde_json::to_string(&get_contracts_msg)?;
-        stream.write_all(msg_json.as_bytes()).await?;
-
-        let mut buffer = [0; 8192]; // Buffer más grande para contratos
-        let n = stream.read(&mut buffer).await?;
-        let response_str = String::from_utf8_lossy(&buffer[..n]);
-
-        if let Ok(Message::Contracts(contracts)) = serde_json::from_str(&response_str) {
-            if let Some(cm) = &self.contract_manager {
-                let mut cm_guard = cm.write().unwrap_or_else(|e| e.into_inner());
-                let mut synced = 0;
-                let mut errors = 0;
-
-                for contract in contracts {
-                    // Validar integridad
-                    if !contract.validate_integrity() {
-                        eprintln!(
-                            "⚠️  Contrato recibido tiene hash de integridad inválido: {}",
-                            contract.address
-                        );
-                        errors += 1;
-                        continue;
-                    }
-
-                    // Verificar si el contrato ya existe
-                    if cm_guard.get_contract(&contract.address).is_none() {
-                        // Contrato nuevo, agregarlo
-                        if cm_guard.deploy_contract(contract.clone()).is_ok() {
-                            synced += 1;
-                        }
-                    } else {
-                        // Contrato existe, verificar si necesita actualización
-                        if let Some(existing) = cm_guard.get_contract(&contract.address) {
-                            // Validar owner
-                            if contract.owner != existing.owner {
-                                eprintln!("⚠️  Intento de actualizar contrato con owner diferente rechazado: {}", contract.address);
-                                errors += 1;
-                                continue;
-                            }
-
-                            // Comparar por updated_at y update_sequence
-                            let should_update = contract.updated_at > existing.updated_at
-                                || (contract.updated_at == existing.updated_at
-                                    && contract.update_sequence > existing.update_sequence);
-
-                            if should_update {
-                                // Actualizar el contrato
-                                if let Some(existing_mut) =
-                                    cm_guard.get_contract_mut(&contract.address)
-                                {
-                                    *existing_mut = contract.clone();
-                                    synced += 1;
-                                }
-                            }
-                        }
-                    }
-                }
-
-                // Actualizar métricas
-                let duration_ms = start_time.elapsed().as_millis() as u64;
-                let timestamp = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap()
-                    .as_secs();
-
-                {
-                    let mut metrics = self
-                        .contract_sync_metrics
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner());
-                    metrics.insert(
-                        address.to_string(),
-                        ContractSyncMetrics {
-                            last_sync_timestamp: timestamp,
-                        },
-                    );
-                }
-
-                if synced > 0 {
-                    println!(
-                        "✅ {synced} contratos sincronizados desde {address} ({duration_ms}ms, {errors} errores)"
-                    );
-                } else if errors > 0 {
-                    println!("⚠️  {errors} contratos rechazados desde {address} por validación");
-                } else {
-                    println!("ℹ️  No hay contratos nuevos para sincronizar desde {address}");
-                }
-            }
-        } else {
-            println!("⚠️  Respuesta inválida al solicitar contratos desde {address}");
-        }
-
-        Ok(())
-    }
-
-    /**
-     * Envía un nuevo contrato a todos los peers con reintentos
-     */
-    pub async fn broadcast_contract(&self, contract: &SmartContract) {
-        let peers: Vec<String> = {
-            let peers_guard = self.peers.lock().unwrap_or_else(|e| e.into_inner());
-            peers_guard.iter().cloned().collect()
-        };
-
-        for peer_addr in peers.iter() {
-            let mut retries = 3;
-            let mut success = false;
-
-            while retries > 0 && !success {
-                let result = self.send_contract_to_peer(peer_addr, contract).await;
-                match result {
-                    Ok(_) => {
-                        success = true;
-                    }
-                    Err(e) => {
-                        let error_msg = e.to_string();
-                        retries -= 1;
-                        if retries > 0 {
-                            let delay_ms = 100 * (4 - retries); // Backoff exponencial: 100ms, 200ms, 300ms
-                            tokio::time::sleep(tokio::time::Duration::from_millis(delay_ms)).await;
-                        } else {
-                            eprintln!(
-                                "Error enviando contrato a {peer_addr} después de 3 intentos: {error_msg}"
-                            );
-                            // Agregar a cola de pendientes (memoria)
-                            let mut pending = self
-                                .pending_contract_broadcasts
-                                .lock()
-                                .unwrap_or_else(|e| e.into_inner());
-                            pending.push((peer_addr.clone(), contract.clone()));
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    /**
-     * Envía un contrato a un peer específico
-     */
-    async fn send_contract_to_peer(
-        &self,
-        address: &str,
-        contract: &SmartContract,
-    ) -> Result<(), String> {
-        let mut stream = self
-            .open_stream(address)
-            .await
-            .map_err(|e| format!("Error conectando: {e}"))?;
-        let msg = Message::NewContract(contract.clone());
-        let msg_json =
-            serde_json::to_string(&msg).map_err(|e| format!("Error serializando: {e}"))?;
-        stream
-            .write_all(msg_json.as_bytes())
-            .await
-            .map_err(|e| format!("Error escribiendo: {e}"))?;
-
-        // Esperar un poco para que el peer procese el mensaje (similar a bloques)
-        tokio::time::sleep(tokio::time::Duration::from_millis(100)).await;
-
-        Ok(())
-    }
-
-    /**
-     * Envía una actualización de contrato a todos los peers con reintentos
-     */
-    pub async fn broadcast_contract_update(&self, contract: &SmartContract) {
-        let peers: Vec<String> = {
-            let peers_guard = self.peers.lock().unwrap_or_else(|e| e.into_inner());
-            peers_guard.iter().cloned().collect()
-        };
-
-        if peers.is_empty() {
-            println!(
-                "⚠️  No hay peers conectados para broadcast de actualización de contrato: {}",
-                contract.address
-            );
-            return;
-        }
-
-        println!(
-            "📤 Broadcast de actualización de contrato {} a {} peers: {:?}",
-            contract.address,
-            peers.len(),
-            peers
-        );
-
-        for peer_addr in peers.iter() {
-            println!(
-                "📤 Enviando actualización de contrato {} a peer: {}",
-                contract.address, peer_addr
-            );
-            let mut retries = 3;
-            let mut success = false;
-
-            while retries > 0 && !success {
-                let result = self.send_contract_update_to_peer(peer_addr, contract).await;
-                match result {
-                    Ok(_) => {
-                        println!(
-                            "✅ Actualización de contrato {} enviada exitosamente a {}",
-                            contract.address, peer_addr
-                        );
-                        success = true;
-                    }
-                    Err(e) => {
-                        let error_msg = e.to_string();
-                        retries -= 1;
-                        if retries > 0 {
-                            let delay_ms = 100 * (4 - retries); // Backoff exponencial: 100ms, 200ms, 300ms
-                            println!(
-                                "⚠️  Error enviando a {} (intento {}): {}, reintentando en {}ms",
-                                peer_addr,
-                                4 - retries,
-                                error_msg,
-                                delay_ms
-                            );
-                            tokio::time::sleep(tokio::time::Duration::from_millis(delay_ms)).await;
-                        } else {
-                            eprintln!("❌ Error enviando actualización de contrato a {peer_addr} después de 3 intentos: {error_msg}");
-                            // Agregar a cola de pendientes (memoria)
-                            let mut pending = self
-                                .pending_contract_broadcasts
-                                .lock()
-                                .unwrap_or_else(|e| e.into_inner());
-                            pending.push((peer_addr.clone(), contract.clone()));
-                        }
-                    }
-                }
-            }
-        }
-
-        println!(
-            "✅ Broadcast de actualización de contrato {} completado",
-            contract.address
-        );
-    }
-
-    /**
-     * Envía una actualización de contrato a un peer específico
-     */
-    async fn send_contract_update_to_peer(
-        &self,
-        address: &str,
-        contract: &SmartContract,
-    ) -> Result<(), String> {
-        println!(
-            "📤 Conectando a {} para enviar UpdateContract de {}",
-            address, contract.address
-        );
-        let mut stream = self
-            .open_stream(address)
-            .await
-            .map_err(|e| format!("Error conectando a {address}: {e}"))?;
-        let msg = Message::UpdateContract(contract.clone());
-        let msg_json = serde_json::to_string(&msg)
-            .map_err(|e| format!("Error serializando UpdateContract: {e}"))?;
-
-        println!(
-            "📤 Enviando UpdateContract de {} a {} (tamaño: {} bytes)",
-            contract.address,
-            address,
-            msg_json.len()
-        );
-        stream
-            .write_all(msg_json.as_bytes())
-            .await
-            .map_err(|e| format!("Error escribiendo UpdateContract a {address}: {e}"))?;
-
-        // Esperar un poco para que el peer procese el mensaje (similar a bloques)
-        tokio::time::sleep(tokio::time::Duration::from_millis(100)).await;
-
-        Ok(())
-    }
-
     #[allow(dead_code)]
     /// Spawn the alive broadcast + suspect sweep loop.
     ///
@@ -3166,7 +2458,7 @@ mod tests {
         source: &str,
         tx: crate::storage::traits::Transaction,
     ) -> Option<crate::consensus::controller::BftEvent> {
-        let (peers, receipts, rates) = empty_process_message_args();
+        let peers = Arc::new(Mutex::new(HashSet::new()));
         peers.lock().unwrap().insert("10.0.0.7:8081".to_string());
         let store: Arc<dyn crate::storage::traits::BlockStore> =
             Arc::new(crate::storage::MemoryStore::new());
@@ -3177,10 +2469,7 @@ mod tests {
             None,
             None,
             None,
-            None,
             Some(source.to_string()),
-            receipts,
-            rates,
             None,
             NodeRole::PeerAndOrderer,
             None,
@@ -3233,27 +2522,13 @@ mod tests {
         }
     }
 
-    type ProcessMsgArgs = (
-        Arc<Mutex<HashSet<String>>>,
-        Arc<Mutex<HashMap<String, (u64, String)>>>,
-        Arc<Mutex<HashMap<String, (u64, usize)>>>,
-    );
-
-    fn empty_process_message_args() -> ProcessMsgArgs {
-        (
-            Arc::new(Mutex::new(HashSet::new())),
-            Arc::new(Mutex::new(HashMap::new())),
-            Arc::new(Mutex::new(HashMap::new())),
-        )
-    }
-
     async fn deliver_ordered_block(
         block: crate::storage::traits::Block,
         signing_provider: Arc<dyn crate::identity::signing::SigningProvider>,
     ) -> Arc<dyn crate::storage::traits::BlockStore> {
         let store: Arc<dyn crate::storage::traits::BlockStore> =
             Arc::new(crate::storage::MemoryStore::new());
-        let (peers, receipts, rates) = empty_process_message_args();
+        let peers = Arc::new(Mutex::new(HashSet::new()));
         Node::process_message(
             Message::OrderedBlock(block),
             &peers,
@@ -3261,9 +2536,6 @@ mod tests {
             None,
             None,
             None,
-            None,
-            receipts,
-            rates,
             None,
             NodeRole::Peer,
             None,
