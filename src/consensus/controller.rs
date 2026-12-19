@@ -470,7 +470,7 @@ impl ProposalBook {
     }
 
     fn next_height(&self) -> u64 {
-        self.store.get_latest_height().map_or(0, |tip| tip + 1)
+        crate::consensus::epochs::height_after(self.store.get_latest_height().ok())
     }
 
     fn record(&mut self, block: &Block) {
