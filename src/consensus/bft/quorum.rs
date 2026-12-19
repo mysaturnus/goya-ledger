@@ -152,9 +152,9 @@ pub fn quorum_threshold_for(validators: usize) -> usize {
 
 #[cfg(kani)]
 mod proofs {
-    use super::{max_faulty_for, quorum_threshold_for};
+    use super::{max_faulty_for, quorum_threshold_for, MIN_BFT_VALIDATORS};
 
-    const MAX_VALIDATORS: usize = 256;
+    const MAX_VALIDATORS: usize = usize::MAX / 3;
 
     fn any_validator_count() -> usize {
         let validators: usize = kani::any();
@@ -195,12 +195,25 @@ mod proofs {
     #[kani::proof]
     fn quorum_before_the_fix_first_breaks_at_five() {
         let validators = any_validator_count();
+        kani::assume(validators >= MIN_BFT_VALIDATORS);
         let breaks =
             !quorums_share_an_honest_validator(validators, quorum_before_the_fix(validators));
         if breaks {
             assert!(validators >= 5);
         }
         kani::cover!(breaks && validators == 5);
+    }
+
+    #[kani::proof]
+    fn quorum_before_the_fix_also_breaks_below_the_bft_minimum() {
+        let validators = any_validator_count();
+        let breaks =
+            !quorums_share_an_honest_validator(validators, quorum_before_the_fix(validators));
+        if breaks {
+            assert!(validators >= 2);
+        }
+        kani::cover!(breaks && validators == 2);
+        kani::cover!(breaks && validators == 3);
     }
 }
 
