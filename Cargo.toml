@@ -8,6 +8,9 @@ version = "0.19.0"
 edition = "2021"
 license = "MIT"
 
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(kani)"] }
+
 [dependencies]
 pqc_crypto_module = { path = "crates/pqc_crypto_module" }
 lazy_static = "1.4"
