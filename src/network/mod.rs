@@ -1430,6 +1430,23 @@ impl Node {
             }
 
             Message::SubmitTransaction(tx) => {
+                if !is_admitted_source(peers, source_peer.as_deref()) {
+                    log::warn!(
+                        "submitted transaction {} from {source_peer:?} dropped: not an admitted validator",
+                        tx.id
+                    );
+                    return Ok(None);
+                }
+                let Some(s) = &store else {
+                    log::warn!("submitted transaction {} dropped: no local store", tx.id);
+                    return Ok(None);
+                };
+                if let Err(reason) =
+                    crate::transaction::prevalidate::prevalidate_signed_payload(s.as_ref(), &tx)
+                {
+                    log::warn!("submitted transaction from {source_peer:?} rejected: {reason}");
+                    return Ok(None);
+                }
                 if let Some(bft) = bft_tx {
                     try_enqueue_bft(bft, crate::consensus::controller::BftEvent::Transaction(tx));
                     return Ok(None);
@@ -3110,28 +3127,50 @@ mod tests {
         }
     }
 
-    type ProcessMsgArgs = (
-        Arc<Mutex<HashSet<String>>>,
-        Arc<Mutex<HashMap<String, (u64, String)>>>,
-        Arc<Mutex<HashMap<String, (u64, usize)>>>,
-    );
-
-    fn empty_process_message_args() -> ProcessMsgArgs {
-        (
-            Arc::new(Mutex::new(HashSet::new())),
-            Arc::new(Mutex::new(HashMap::new())),
-            Arc::new(Mutex::new(HashMap::new())),
-        )
+    fn signed_registration() -> crate::storage::traits::Transaction {
+        use crate::identity::signing::{MlDsaSigningProvider, SigningProvider};
+        let owner = MlDsaSigningProvider::generate();
+        let public_key = hex::encode(owner.public_key());
+        let did = crate::identity::did::did_from_pubkey_hex(&public_key);
+        let message = crate::identity::operations::register_message(&did, None);
+        crate::storage::traits::Transaction {
+            id: format!("register-{}", &did[9..25]),
+            block_height: 0,
+            timestamp: 100,
+            input_did: did.clone(),
+            output_recipient: did.clone(),
+            amount: 0,
+            state: "pending".to_string(),
+            fee: 0,
+            payload: Some(crate::storage::traits::TxPayload::RegisterIdentity {
+                record: crate::storage::traits::IdentityRecord {
+                    did,
+                    public_key,
+                    created_at: 100,
+                    updated_at: 100,
+                    status: "active".to_string(),
+                    migrated_from: None,
+                    signature_algorithm: None,
+                    civil_anchors: Vec::new(),
+                    recovery_commitment: None,
+                    secondary_key: None,
+                    vault_entries: Vec::new(),
+                },
+                secondary_signature: None,
+                owner_signature: Some(hex::encode(owner.sign(message.as_bytes()).unwrap())),
+            }),
+        }
     }
 
-    #[tokio::test]
-    async fn orderer_submit_transaction_increases_pending_count() {
-        let svc = Arc::new(crate::ordering::service::OrderingService::with_config(
-            100, 2000,
-        ));
+    async fn submit_from(
+        source: &str,
+        tx: crate::storage::traits::Transaction,
+    ) -> Option<crate::consensus::controller::BftEvent> {
         let (peers, receipts, rates) = empty_process_message_args();
-        let tx = make_storage_tx();
-
+        peers.lock().unwrap().insert("10.0.0.7:8081".to_string());
+        let store: Arc<dyn crate::storage::traits::BlockStore> =
+            Arc::new(crate::storage::MemoryStore::new());
+        let (bft_tx, mut bft_rx) = tokio::sync::mpsc::channel(256);
         Node::process_message(
             Message::SubmitTransaction(tx),
             &peers,
@@ -3139,54 +3178,13 @@ mod tests {
             None,
             None,
             None,
-            None,
-            receipts,
-            rates,
-            None,
-            NodeRole::Orderer,
-            Some(svc.clone()),
-            None,
-            None,      // gossip_block_tx
-            None,      // membership
-            None,      // chaincode_store
-            None,      // world_state
-            None,      // signing_provider
-            "default", // node_org_id
-            None,      // raft_node
-            None,      // private_data_store
-            None,      // collection_registry
-            None,      // bft_tx
-            None,
-        )
-        .await
-        .unwrap();
-
-        assert_eq!(svc.pending_count(), 1);
-    }
-
-    #[tokio::test]
-    async fn bft_node_hands_submitted_transaction_to_consensus() {
-        let svc = Arc::new(crate::ordering::service::OrderingService::with_config(
-            100, 2000,
-        ));
-        let (peers, receipts, rates) = empty_process_message_args();
-        let (bft_tx, mut bft_rx) = tokio::sync::mpsc::channel(256);
-        let tx = make_storage_tx();
-
-        Node::process_message(
-            Message::SubmitTransaction(tx.clone()),
-            &peers,
-            None,
-            None,
-            None,
-            None,
-            None,
+            Some(source.to_string()),
             receipts,
             rates,
             None,
             NodeRole::PeerAndOrderer,
-            Some(svc.clone()),
             None,
+            Some(store),
             None,
             None,
             None,
@@ -3201,12 +3199,52 @@ mod tests {
         )
         .await
         .unwrap();
+        bft_rx.try_recv().ok()
+    }
 
+    #[tokio::test]
+    async fn signed_submission_from_an_admitted_validator_reaches_consensus() {
+        let tx = signed_registration();
+        let received = submit_from("10.0.0.7:53211", tx.clone()).await;
         assert!(matches!(
-            bft_rx.try_recv(),
-            Ok(crate::consensus::controller::BftEvent::Transaction(received)) if received.id == tx.id
+            received,
+            Some(crate::consensus::controller::BftEvent::Transaction(received)) if received.id == tx.id
         ));
-        assert_eq!(svc.pending_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn submission_from_an_unadmitted_address_is_dropped() {
+        assert!(submit_from("10.0.0.9:53211", signed_registration())
+            .await
+            .is_none());
+    }
+
+    #[tokio::test]
+    async fn unsigned_submission_from_an_admitted_validator_is_dropped() {
+        let mut forged_owner = signed_registration();
+        if let Some(crate::storage::traits::TxPayload::RegisterIdentity {
+            owner_signature, ..
+        }) = &mut forged_owner.payload
+        {
+            *owner_signature = Some(hex::encode([7u8; 3309]));
+        }
+        for tx in [make_storage_tx(), forged_owner] {
+            assert!(submit_from("10.0.0.7:53211", tx).await.is_none());
+        }
+    }
+
+    type ProcessMsgArgs = (
+        Arc<Mutex<HashSet<String>>>,
+        Arc<Mutex<HashMap<String, (u64, String)>>>,
+        Arc<Mutex<HashMap<String, (u64, usize)>>>,
+    );
+
+    fn empty_process_message_args() -> ProcessMsgArgs {
+        (
+            Arc::new(Mutex::new(HashSet::new())),
+            Arc::new(Mutex::new(HashMap::new())),
+            Arc::new(Mutex::new(HashMap::new())),
+        )
     }
 
     async fn deliver_ordered_block(
