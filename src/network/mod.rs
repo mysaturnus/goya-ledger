@@ -81,8 +81,6 @@ pub enum Message {
     OrderedBlock(crate::storage::traits::Block),
     /// Raft consensus message (protobuf-serialized via prost).
     RaftMessage(Vec<u8>),
-    /// Gossip alive message for peer liveness detection.
-    Alive(gossip::AliveMessage),
     /// Pull-based state sync: request blocks starting from `from_height`.
     StateRequest {
         from_height: u64,
@@ -172,7 +170,6 @@ impl Message {
             Message::SubmitTransaction(_) => "SubmitTransaction",
             Message::OrderedBlock(_) => "OrderedBlock",
             Message::RaftMessage(_) => "RaftMessage",
-            Message::Alive(_) => "Alive",
             Message::StateRequest { .. } => "StateRequest",
             Message::StateResponse { .. } => "StateResponse",
             Message::ProposalRequest { .. } => "ProposalRequest",
@@ -221,8 +218,6 @@ pub struct Node {
     /// BFT event channel — routes incoming BFT messages to the consensus controller.
     pub bft_tx: Option<tokio::sync::mpsc::Sender<crate::consensus::controller::BftEvent>>,
     pub admission_gate: Option<Arc<admission::AdmissionGate>>,
-    /// Gossip membership table for alive-based liveness tracking.
-    pub membership: gossip::MembershipTable,
     /// Organization ID of this node (used in alive messages and endorsements).
     pub org_id: String,
     /// Chaincode package store for loading Wasm during endorsement simulation.
@@ -237,9 +232,6 @@ pub struct Node {
     pub private_data_store: Option<Arc<dyn crate::private_data::PrivateDataStore>>,
     /// Collection registry for validating membership on private data push.
     pub collection_registry: Option<Arc<dyn crate::private_data::CollectionRegistry>>,
-    #[allow(dead_code)]
-    /// Monotonically increasing alive sequence counter.
-    pub alive_sequence: Arc<Mutex<u64>>,
     /// P2P-level security: peer scoring, reputation, per-peer rate limiting.
     pub network_security: Arc<Mutex<NetworkSecurityManager>>,
     /// Anchor peers for cross-org gossip discovery (parsed from `ANCHOR_PEERS` env).
@@ -477,9 +469,7 @@ impl Node {
             gossip_block_tx: None,
             bft_tx: None,
             admission_gate: None,
-            membership: gossip::MembershipTable::new(gossip::ALIVE_TIMEOUT_MS),
             org_id: std::env::var("ORG_ID").unwrap_or_else(|_| "default".to_string()),
-            alive_sequence: Arc::new(Mutex::new(0)),
             network_security: Arc::new(Mutex::new(NetworkSecurityManager::with_defaults())),
             anchor_peers: std::env::var("ANCHOR_PEERS")
                 .map(|v| gossip::parse_anchor_peers(&v))
@@ -625,7 +615,6 @@ impl Node {
         let role = self.role;
         let ordering_service = self.ordering_service.clone();
         let store = self.store.clone();
-        let membership = self.membership.clone();
         let chaincode_store = self.chaincode_store.clone();
         let world_state = self.world_state.clone();
         let signing_provider = self.signing_provider.clone();
@@ -663,7 +652,6 @@ impl Node {
                     let ordering_service_clone = ordering_service.clone();
                     let store_clone = store.clone();
                     let gossip_tx_clone = gossip_tx.clone();
-                    let membership_clone = membership.clone();
                     let chaincode_store_clone = chaincode_store.clone();
                     let world_state_clone = world_state.clone();
                     let signing_provider_clone = signing_provider.clone();
@@ -701,7 +689,6 @@ impl Node {
                             ordering_service_clone,
                             store_clone,
                             Some(gossip_tx_clone),
-                            membership_clone,
                             chaincode_store_clone,
                             world_state_clone,
                             signing_provider_clone,
@@ -743,7 +730,6 @@ impl Node {
         ordering_service: Option<Arc<crate::ordering::service::OrderingService>>,
         store: Option<Arc<dyn crate::storage::traits::BlockStore>>,
         gossip_block_tx: GossipBlockTx,
-        membership: gossip::MembershipTable,
         chaincode_store: Option<Arc<dyn crate::chaincode::ChaincodePackageStore>>,
         world_state: Option<Arc<dyn crate::storage::world_state::WorldState>>,
         signing_provider: Option<Arc<dyn crate::identity::signing::SigningProvider>>,
@@ -800,7 +786,6 @@ impl Node {
                             ordering_service.clone(),
                             store.clone(),
                             gossip_block_tx.clone(),
-                            Some(&membership),
                             chaincode_store.clone(),
                             world_state.clone(),
                             signing_provider.clone(),
@@ -909,7 +894,6 @@ impl Node {
                     ordering_service.clone(),
                     store.clone(),
                     gossip_block_tx.clone(),
-                    Some(&membership),
                     chaincode_store.clone(),
                     world_state.clone(),
                     signing_provider.clone(),
@@ -974,7 +958,6 @@ impl Node {
         ordering_service: Option<Arc<crate::ordering::service::OrderingService>>,
         store: Option<Arc<dyn crate::storage::traits::BlockStore>>,
         _gossip_block_tx: GossipBlockTx,
-        membership: Option<&gossip::MembershipTable>,
         chaincode_store: Option<Arc<dyn crate::chaincode::ChaincodePackageStore>>,
         world_state: Option<Arc<dyn crate::storage::world_state::WorldState>>,
         signing_provider: Option<Arc<dyn crate::identity::signing::SigningProvider>>,
@@ -1113,23 +1096,6 @@ impl Node {
                 Ok(None)
             }
 
-            Message::Alive(alive) => {
-                if let Some(table) = membership {
-                    let now_ms = std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .unwrap_or_default()
-                        .as_millis() as u64;
-                    table.record_alive_full(
-                        &alive.peer_address,
-                        &alive.org_id,
-                        alive.sequence,
-                        now_ms,
-                        alive.latest_height,
-                    );
-                }
-                Ok(None)
-            }
-
             Message::StateRequest { from_height } => {
                 if !is_admitted_source(peers, source_peer.as_deref()) {
                     return Err(format!(
@@ -1188,6 +1154,12 @@ impl Node {
                 channel_id: _,
                 proposal: _,
             } => {
+                if !is_admitted_source(peers, source_peer.as_deref()) {
+                    log::warn!(
+                        "endorsement request from {source_peer:?} dropped: not an admitted validator"
+                    );
+                    return Ok(None);
+                }
                 // Peer-side endorsement: simulate chaincode and return signed rwset.
                 let cc_store = match &chaincode_store {
                     Some(s) => s,
@@ -1297,6 +1269,12 @@ impl Node {
                 value,
                 sender_org,
             } => {
+                if !is_admitted_source(peers, source_peer.as_deref()) {
+                    log::warn!(
+                        "private data push from {source_peer:?} dropped: not an admitted validator"
+                    );
+                    return Ok(None);
+                }
                 // Validate membership and store private data from peer.
                 let accepted = if let (Some(reg), Some(pd_store)) =
                     (&collection_registry, &private_data_store)
@@ -2140,83 +2118,6 @@ impl Node {
             .await;
     }
 
-    #[allow(dead_code)]
-    /// Spawn the alive broadcast + suspect sweep loop.
-    ///
-    /// Every `alive_interval_ms` the node:
-    /// 1. Broadcasts an `Alive` message to all connected peers.
-    /// 2. Sweeps the membership table and marks silent peers as suspect.
-    ///
-    /// The returned `JoinHandle` can be used to abort the loop on shutdown.
-    pub fn start_alive_loop(&self, alive_interval_ms: u64) -> tokio::task::JoinHandle<()> {
-        let node = self.clone();
-        tokio::spawn(async move {
-            let mut interval =
-                tokio::time::interval(tokio::time::Duration::from_millis(alive_interval_ms));
-            loop {
-                interval.tick().await;
-
-                // Bump sequence number.
-                let seq = {
-                    let mut seq_guard = node
-                        .alive_sequence
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner());
-                    *seq_guard += 1;
-                    *seq_guard
-                };
-
-                let now_ms = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap_or_default()
-                    .as_millis() as u64;
-
-                // Include local height for anti-entropy gap detection.
-                let local_height = node
-                    .store
-                    .as_ref()
-                    .and_then(|s| s.get_latest_height().ok())
-                    .unwrap_or(0);
-
-                // Build alive message (signature left zeroed — real signing in a future subtask).
-                let alive = gossip::AliveMessage::with_height(
-                    node.address.to_string(),
-                    &node.org_id,
-                    now_ms / 1000,
-                    seq,
-                    vec![0u8; 64],
-                    local_height,
-                );
-
-                let msg = Message::Alive(alive);
-                let Ok(json) = serde_json::to_string(&msg) else {
-                    continue;
-                };
-
-                // Broadcast to all peers.
-                let peers: Vec<String> = {
-                    let g = node.peers.lock().unwrap_or_else(|e| e.into_inner());
-                    g.iter().cloned().collect()
-                };
-                for peer_addr in &peers {
-                    if let Ok(mut stream) = node.open_stream(peer_addr).await {
-                        let _ =
-                            tokio::io::AsyncWriteExt::write_all(&mut stream, json.as_bytes()).await;
-                    }
-                }
-
-                // Sweep for suspects.
-                let suspects = node.membership.sweep_suspects(now_ms);
-                for s in &suspects {
-                    eprintln!(
-                        "[gossip] peer {} marked as suspect (no alive for {}ms)",
-                        s, node.membership.timeout_ms
-                    );
-                }
-            }
-        })
-    }
-
     /// Spawn the pull-based state sync loop.
     ///
     /// Every `pull_interval_ms` the node asks each peer for blocks it is missing
@@ -2454,17 +2355,20 @@ mod tests {
         }
     }
 
-    async fn submit_from(
+    async fn deliver_from(
         source: &str,
-        tx: crate::storage::traits::Transaction,
-    ) -> Option<crate::consensus::controller::BftEvent> {
+        message: Message,
+    ) -> (
+        Option<Message>,
+        Option<crate::consensus::controller::BftEvent>,
+    ) {
         let peers = Arc::new(Mutex::new(HashSet::new()));
         peers.lock().unwrap().insert("10.0.0.7:8081".to_string());
         let store: Arc<dyn crate::storage::traits::BlockStore> =
             Arc::new(crate::storage::MemoryStore::new());
         let (bft_tx, mut bft_rx) = tokio::sync::mpsc::channel(256);
-        Node::process_message(
-            Message::SubmitTransaction(tx),
+        let response = Node::process_message(
+            message,
             &peers,
             None,
             None,
@@ -2478,7 +2382,6 @@ mod tests {
             None,
             None,
             None,
-            None,
             "default",
             None,
             None,
@@ -2488,7 +2391,32 @@ mod tests {
         )
         .await
         .unwrap();
-        bft_rx.try_recv().ok()
+        (response, bft_rx.try_recv().ok())
+    }
+
+    async fn submit_from(
+        source: &str,
+        tx: crate::storage::traits::Transaction,
+    ) -> Option<crate::consensus::controller::BftEvent> {
+        deliver_from(source, Message::SubmitTransaction(tx)).await.1
+    }
+
+    #[tokio::test]
+    async fn private_data_push_from_an_unadmitted_address_is_dropped() {
+        let push = |sender_org: &str| Message::PrivateDataPush {
+            collection: "col".to_string(),
+            key: "k".to_string(),
+            value: b"v".to_vec(),
+            sender_org: sender_org.to_string(),
+        };
+        assert!(deliver_from("10.0.0.9:53211", push("org1"))
+            .await
+            .0
+            .is_none());
+        assert!(matches!(
+            deliver_from("10.0.0.7:53211", push("org1")).await.0,
+            Some(Message::PrivateDataAck { .. })
+        ));
     }
 
     #[tokio::test]
@@ -2540,7 +2468,6 @@ mod tests {
             NodeRole::Peer,
             None,
             Some(store.clone()),
-            None,
             None,
             None,
             None,
