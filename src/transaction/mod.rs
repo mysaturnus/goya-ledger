@@ -3,6 +3,7 @@ pub mod executor;
 pub mod mempool;
 pub mod mvcc;
 pub mod parallel;
+pub mod prevalidate;
 pub mod proposal;
 pub mod rwset;
 pub mod value;
@@ -352,6 +353,48 @@ mod tests {
             owner_signature: sign(&owner, &revoke_message(&did)),
         });
         assert!(apply_tx_payload(&node_b, &stolen_key_revocation).is_err());
+    }
+
+    #[test]
+    fn prevalidation_accepts_a_signed_payload_without_writing_it() {
+        let node = MemoryStore::new();
+        let owner = MlDsaSigningProvider::generate();
+        let (did, _) = identity_of(&owner);
+
+        prevalidate::prevalidate_signed_payload(&node, &register_tx(&owner)).unwrap();
+
+        assert!(node.read_identity(&did).is_err());
+    }
+
+    #[test]
+    fn prevalidation_rejects_transactions_without_a_signed_payload() {
+        for payload in [None, Some(TxPayload::Transfer { amount: 0 })] {
+            let unsigned = Transaction {
+                payload,
+                ..tx_with(TxPayload::Transfer { amount: 0 })
+            };
+            assert!(
+                prevalidate::prevalidate_signed_payload(&MemoryStore::new(), &unsigned).is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn prevalidation_rejects_a_payload_the_block_would_reject() {
+        let node = MemoryStore::new();
+        let owner = MlDsaSigningProvider::generate();
+        let thief = MlDsaSigningProvider::generate();
+        let (did, _) = identity_of(&owner);
+        apply_tx_payload(&node, &register_tx(&owner)).unwrap();
+
+        let forged = tx_with(TxPayload::RevokeIdentity {
+            did: did.clone(),
+            revoked_at: 200,
+            secondary_signature: None,
+            owner_signature: sign(&thief, &revoke_message(&did)),
+        });
+
+        assert!(prevalidate::prevalidate_signed_payload(&node, &forged).is_err());
     }
 
     #[test]

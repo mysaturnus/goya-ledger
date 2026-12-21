@@ -206,14 +206,6 @@ async fn deploy_contract_inner(
             })?
     };
 
-    if let Some(node) = &state.node {
-        let node_clone = node.clone();
-        let contract_clone = contract.clone();
-        tokio::spawn(async move {
-            node_clone.broadcast_contract(&contract_clone).await;
-        });
-    }
-
     log::debug!("[DEPLOY] Deploy completado, address: {address}");
     Ok(HttpResponse::Created().json(ApiResponse::success_with_code(address, 201, trace)))
 }
@@ -431,34 +423,7 @@ pub async fn execute_contract_function(
 
     match execution_result {
         Ok(result) => {
-            // Save updated state and broadcast
-            let contract_for_broadcast = contract_manager.get_contract(&address).cloned();
-            drop(contract_manager); // Release lock before I/O
-
-            if let Some(contract_clone) = contract_for_broadcast {
-                if let Some(node) = &state.node {
-                    let node_clone = node.clone();
-                    let contract_for_broadcast = contract_clone.clone();
-
-                    let peers_count = {
-                        match node_clone.peers.lock() {
-                            Ok(peers_guard) => peers_guard.len(),
-                            Err(e) => {
-                                eprintln!("Warning: Error acquiring peers lock: {e}");
-                                0
-                            }
-                        }
-                    };
-
-                    if peers_count > 0 {
-                        tokio::spawn(async move {
-                            node_clone
-                                .broadcast_contract_update(&contract_for_broadcast)
-                                .await;
-                        });
-                    }
-                }
-            }
+            drop(contract_manager);
 
             Ok(HttpResponse::Ok().json(ApiResponse::success(result, trace)))
         }
