@@ -146,12 +146,10 @@ impl EpochSchedule {
 
     fn scheduled_at(&self, height: u64) -> ScheduledEpoch {
         let epochs = self.refreshed();
-        epochs
-            .iter()
-            .rev()
-            .find(|scheduled| scheduled.epoch.activation_height <= height)
-            .unwrap_or(&epochs[0])
-            .clone()
+        in_force(&epochs, height, |scheduled| {
+            scheduled.epoch.activation_height
+        })
+        .clone()
     }
 
     fn refreshed(&self) -> std::sync::RwLockReadGuard<'_, Vec<ScheduledEpoch>> {
@@ -172,6 +170,96 @@ impl EpochSchedule {
             epochs.push(ScheduledEpoch::new(number, epoch)?);
         }
         Ok(())
+    }
+}
+
+pub fn height_after(committed_tip: Option<u64>) -> u64 {
+    committed_tip.map_or(0, |tip| tip + 1)
+}
+
+pub fn in_force<T>(epochs: &[T], height: u64, activation_height: impl Fn(&T) -> u64) -> &T {
+    epochs
+        .iter()
+        .rev()
+        .find(|epoch| activation_height(*epoch) <= height)
+        .unwrap_or(&epochs[0])
+}
+
+#[cfg(kani)]
+mod proofs {
+    use super::{height_after, in_force};
+
+    const EPOCHS: usize = 4;
+
+    fn any_schedule() -> [u64; EPOCHS] {
+        let activations: [u64; EPOCHS] = kani::any();
+        kani::assume(activations[0] == 0);
+        kani::assume(activations.windows(2).all(|pair| pair[0] < pair[1]));
+        activations
+    }
+
+    fn any_committed_tip() -> Option<u64> {
+        let tip: Option<u64> = kani::any();
+        kani::assume(tip != Some(u64::MAX));
+        tip
+    }
+
+    fn due_epoch(activations: &[u64; EPOCHS], next_height: u64) -> usize {
+        let numbered: [(usize, u64); EPOCHS] =
+            std::array::from_fn(|number| (number, activations[number]));
+        in_force(&numbered, next_height, |epoch| epoch.1).0
+    }
+
+    fn committed(tip: Option<u64>, height: u64) -> bool {
+        tip.is_some_and(|tip| tip >= height)
+    }
+
+    fn any_entered_epoch(due: usize) -> usize {
+        let entered: usize = kani::any();
+        kani::assume((1..=due).contains(&entered));
+        entered
+    }
+
+    #[kani::proof]
+    #[kani::unwind(6)]
+    fn entering_an_epoch_needs_the_block_before_its_activation() {
+        let activations = any_schedule();
+        let tip = any_committed_tip();
+        let entered = any_entered_epoch(due_epoch(&activations, height_after(tip)));
+        assert!(committed(tip, activations[entered] - 1));
+    }
+
+    #[kani::proof]
+    #[kani::unwind(6)]
+    fn an_epoch_is_entered_once_the_block_before_it_is_committed() {
+        let activations = any_schedule();
+        let tip = any_committed_tip();
+        let number: usize = kani::any();
+        kani::assume(number < EPOCHS);
+        if committed(tip, activations[number].saturating_sub(1)) && tip.is_some() {
+            assert!(due_epoch(&activations, height_after(tip)) >= number);
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(6)]
+    #[kani::should_panic]
+    fn entering_every_recorded_epoch_breaks_the_boundary() {
+        let activations = any_schedule();
+        let tip = any_committed_tip();
+        let entered = any_entered_epoch(EPOCHS - 1);
+        assert!(committed(tip, activations[entered] - 1));
+    }
+
+    #[kani::proof]
+    #[kani::unwind(6)]
+    #[kani::should_panic]
+    fn entering_one_block_early_breaks_the_boundary() {
+        let activations = any_schedule();
+        let tip = any_committed_tip();
+        kani::assume(tip.is_some_and(|tip| tip < u64::MAX - 1));
+        let entered = any_entered_epoch(due_epoch(&activations, height_after(tip) + 1));
+        assert!(committed(tip, activations[entered] - 1));
     }
 }
 
