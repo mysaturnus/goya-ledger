@@ -71,19 +71,12 @@ impl<V: SignatureVerifier> QuorumValidator<V> {
 
     /// Maximum number of faulty nodes tolerated: `f = (n - 1) / 3`.
     pub fn max_faulty(&self) -> usize {
-        let n = self.validators.len();
-        if n == 0 {
-            return 0;
-        }
-        (n - 1) / 3
+        max_faulty_for(self.validators.len())
     }
 
     /// Minimum votes required for quorum: `⌊2n/3⌋ + 1`.
     pub fn quorum_threshold(&self) -> usize {
-        if self.validators.is_empty() {
-            return 0;
-        }
-        2 * self.validators.len() / 3 + 1
+        quorum_threshold_for(self.validators.len())
     }
 
     /// Validate a single vote: known voter + valid signature.
@@ -143,6 +136,87 @@ impl<V: SignatureVerifier> QuorumValidator<V> {
 }
 
 /// Test-only signature verifier that accepts any non-empty signature.
+pub fn max_faulty_for(validators: usize) -> usize {
+    if validators == 0 {
+        return 0;
+    }
+    (validators - 1) / 3
+}
+
+pub fn quorum_threshold_for(validators: usize) -> usize {
+    if validators == 0 {
+        return 0;
+    }
+    2 * validators / 3 + 1
+}
+
+#[cfg(kani)]
+mod proofs {
+    use super::{max_faulty_for, quorum_threshold_for, MIN_BFT_VALIDATORS};
+
+    const MAX_VALIDATORS: usize = usize::MAX / 3;
+
+    fn any_validator_count() -> usize {
+        let validators: usize = kani::any();
+        kani::assume((1..=MAX_VALIDATORS).contains(&validators));
+        validators
+    }
+
+    fn quorums_share_an_honest_validator(validators: usize, quorum: usize) -> bool {
+        2 * quorum >= validators + max_faulty_for(validators) + 1
+    }
+
+    fn honest_validators_reach_quorum(validators: usize, quorum: usize) -> bool {
+        quorum <= validators - max_faulty_for(validators)
+    }
+
+    fn quorum_before_the_fix(validators: usize) -> usize {
+        2 * max_faulty_for(validators) + 1
+    }
+
+    #[kani::proof]
+    fn quorum_threshold_is_safe_and_live() {
+        let validators = any_validator_count();
+        let quorum = quorum_threshold_for(validators);
+        assert!(quorums_share_an_honest_validator(validators, quorum));
+        assert!(honest_validators_reach_quorum(validators, quorum));
+    }
+
+    #[kani::proof]
+    #[kani::should_panic]
+    fn quorum_before_the_fix_breaks_safety() {
+        let validators = any_validator_count();
+        assert!(quorums_share_an_honest_validator(
+            validators,
+            quorum_before_the_fix(validators)
+        ));
+    }
+
+    #[kani::proof]
+    fn quorum_before_the_fix_first_breaks_at_five() {
+        let validators = any_validator_count();
+        kani::assume(validators >= MIN_BFT_VALIDATORS);
+        let breaks =
+            !quorums_share_an_honest_validator(validators, quorum_before_the_fix(validators));
+        if breaks {
+            assert!(validators >= 5);
+        }
+        kani::cover!(breaks && validators == 5);
+    }
+
+    #[kani::proof]
+    fn quorum_before_the_fix_also_breaks_below_the_bft_minimum() {
+        let validators = any_validator_count();
+        let breaks =
+            !quorums_share_an_honest_validator(validators, quorum_before_the_fix(validators));
+        if breaks {
+            assert!(validators >= 2);
+        }
+        kani::cover!(breaks && validators == 2);
+        kani::cover!(breaks && validators == 3);
+    }
+}
+
 #[cfg(test)]
 #[derive(Clone)]
 pub struct AcceptAllVerifier;
