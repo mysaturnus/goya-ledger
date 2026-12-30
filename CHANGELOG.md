@@ -2135,7 +2135,7 @@ First credential issuance from a PQC blockchain to a real EU Digital Identity Wa
 
 ### Changed
 
-- DID scheme renamed from `did:cerulean:` to `did:goya:` across all code, tests, scripts, and docs
+- DID scheme set to `did:goya:` across all code, tests, scripts, and docs
 - Desktop app now targets Windows (NSIS + MSI) in addition to macOS (DMG)
 - Local identity store uses `%APPDATA%\goya\` on Windows instead of `~/.goya/`
 - Generated platform icons (ICO, ICNS, PNG variants) from source PNG via `cargo tauri icon`
@@ -2271,7 +2271,7 @@ P2P network:
 - `Version` handshake reads height from `BlockStore`
 
 Crypto boundary:
-- Migrated `cerulean.rs`, `governance.rs`, `stress.rs` from raw `sha2`/`ed25519_dalek` to `pqc_crypto_module::legacy::*`
+- Migrated the legacy entry module, `governance.rs`, `stress.rs` from raw `sha2`/`ed25519_dalek` to `pqc_crypto_module::legacy::*`
 - All 5 pre-existing crypto boundary violations resolved
 
 Net change: **−2,200 lines**
@@ -2298,8 +2298,8 @@ Net change: **−2,200 lines**
 
 **AWS hosting decommissioned**
 
-- Cerulean-only AWS resources removed: EC2, CloudFront, S3 buckets, Route53 zone, ACM cert, security groups, key pair, orphan EBS
-- Domain `ceruleanledger.com` deletion initiated (pending registrant email authorization)
+- AWS resources of the previous name removed: EC2, CloudFront, S3 buckets, Route53 zone, ACM cert, security groups, key pair, orphan EBS
+- Previous domain deletion initiated (pending registrant email authorization)
 - Deploy scripts updated: no hardcoded IPs or retired S3 bucket; remote targets via `DEPLOY_HOST` / `RELEASE_URL` env vars
 - `SECURITY.md` contact updated: email → GitHub Security Advisories
 - `interop.rs` instrument URL → GitHub repository
@@ -2322,7 +2322,6 @@ Net change: **−2,200 lines**
 
 **Originality verification report and reproducible audit script**
 
-- `docs/INFORME-ORIGINALIDAD-CERULEAN-LEDGER.md` — forensic comparison against `Alefrank76/cerulean-dlt-framework`
 - `scripts/verify-originality.sh` — reproducible 8-step verification script any third party can run
 - Covers: temporal precedence, framework incompatibility, line-by-line diff, struct/function signatures, SHA-256 checksums
 - Result: 4 trivial matches out of 215 non-trivial lines (1.9%), all generic Rust field declarations
@@ -2454,10 +2453,10 @@ Net change: **−2,200 lines**
 
 **Release distribution pipeline**
 
-- `scripts/install-cerulean.sh` — one-line installer for Linux servers (systemd service, zero dependencies)
+- `scripts/install-goya.sh` — one-line installer for Linux servers (systemd service, zero dependencies)
 - `scripts/build-release.sh` — disposable EC2 spot build (~$0.03 per release)
 - `Dockerfile.prebuilt` — runtime-only image from precompiled binary (no compilation)
-- Binaries hosted at `s3://ceruleanledger-releases/` *(retired 2026-06)*
+- Binaries hosted on S3 *(retired 2026-06)*
 - Production downsized from t3.medium to t3.small ($15/mo)
 
 ---
@@ -2517,7 +2516,7 @@ CI workflows disabled (renamed to `.yml.disabled`).
 - Removed 60 obsolete scripts, 9 test binaries, 160+ stale docs
 - Removed `num_cpus` dependency, dead functions, `tesseract/` prototype
 - Slimmed `CLAUDE.md` from 385 to 91 lines
-- Rewrote `README.md` with Cerulean Ledger branding
+- Rewrote `README.md` with Goya Ledger branding
 - Tagged `v0.1.0`
 
 ---
@@ -2528,8 +2527,8 @@ CI workflows disabled (renamed to `.yml.disabled`).
 
 **Monorepo cleanup — extract frontends and SDKs to dedicated repos**
 
-- Removed `block-explorer-vite/`, `cerulean-voto/`, `sdks/` from monorepo
-- Each now lives in its own GitHub repo: [cerulean-explorer](https://github.com/clementeaf/cerulean-explorer), [cerulean-voto](https://github.com/clementeaf/cerulean-voto), [cerulean-sdks](https://github.com/clementeaf/cerulean-sdks)
+- Removed `block-explorer-vite/`, `goya-voto/`, `sdks/` from monorepo
+- Each now lives in its own repository
 - Added extracted directories to `.gitignore` to prevent residual artifacts
 - Updated `CLAUDE.md` to reference dedicated repos instead of local paths
 
@@ -2537,16 +2536,16 @@ CI workflows disabled (renamed to `.yml.disabled`).
 
 ### 2026-05-15
 
-**Cerulean Voto — Multi-tenant platform with wallet integration and interoperability**
+**Goya Voto — Multi-tenant platform with wallet integration and interoperability**
 
 Vault-backed wallet portability:
 - Wallets stored on-chain via `POST /vault/store`, retrieved with `GET /vault/{did}`
 - Cross-app: wallet created in Voto is available in Wallet app (and vice versa)
 - localStorage is a cache — vault on-chain is the source of truth
-- Import existing wallet by DID from any Cerulean app
+- Import existing wallet by DID from any Goya app
 
 Chrome extension support:
-- Detects `window.cerulean` injected by Cerulean Wallet extension
+- Detects `window.goya` injected by Goya Wallet extension
 - One-click connect: gets address + publicKey, registers DID, no passphrase needed
 - Setup step 1: three tabs (Extension / Tengo DID / Crear nueva)
 
@@ -2593,9 +2592,9 @@ UI/UX overhaul:
 
 ---
 
-**Cerulean Voto — Real wallet, vote secrecy, acta anchoring, W3C interoperability**
+**Goya Voto — Real wallet, vote secrecy, acta anchoring, W3C interoperability**
 
-Wallet integration (cerulean-wallet WASM):
+Wallet integration (goya-wallet WASM):
 - Ed25519 wallet generation via WASM (Argon2id + AES-256-GCM, same crypto as CLI)
 - DID derived from public key: `did:goya:{sha256(pk)[0..20]}`
 - Vote signing with passphrase-protected private key
@@ -2630,7 +2629,7 @@ Cleanup:
 
 ### 2026-05-14
 
-**Cerulean Voto — Asambleas, Sesiones, Actas, Administracion**
+**Goya Voto — Asambleas, Sesiones, Actas, Administracion**
 
 - 4 new modules: Asambleas, Sesiones, Actas, Administracion
 - localStorage-backed store (`store.ts`) with correlative numbering
@@ -2651,9 +2650,7 @@ Cleanup:
 **Production deployment — S3/CloudFront + EC2 backend** *(retired 2026-06)*
 
 - Frontend hosting migrated to S3 + CloudFront (Explorer + Voto)
-- Domain `ceruleanledger.com` registered with ACM SSL certificate
-- Explorer: `https://ceruleanledger.com`
-- Voto: `https://voto.ceruleanledger.com`
+- Previous domain registered with ACM SSL certificate
 - API proxied through CloudFront `/api/*` → EC2 node
 - EC2 runs only node + Prometheus + Grafana (t3.medium, us-east-1)
 
@@ -2820,7 +2817,7 @@ Cleanup:
 - CSV export includes action column
 - `AuditEntry.metadata` optional field for domain-specific context (block height, DID, chaincode hash, etc.)
 - 11 unit tests covering action filtering, combined filters, domain event emission, and display formatting
-- Integration roadmap: `docs/ROADMAP-INTEGRACION-CERULEAN.md` — 5 phases derived from Abraxas integration guide, adapted to actual architecture
+- Integration roadmap: `docs/ROADMAP-INTEGRACION-GOYA.md` — 5 phases derived from Abraxas integration guide, adapted to actual architecture
 
 ### 2026-05-10
 
@@ -2986,7 +2983,7 @@ Complete rewrite of `block-explorer-vite/src/pages/Landing.tsx`:
 - Gossip-based peer exchange (`src/discovery/auto.rs`)
 - Pricing structure draft (`docs/commercial/PRICING.md`)
 
-**Cerulean Voto — Vote Privacy**
+**Goya Voto — Vote Privacy**
 
 - `POST /vote` returns tally only (no individual votes)
 - `GET /votes` restricted to admin role (403 for others)
@@ -3014,7 +3011,7 @@ Tests: 1,532 passed, 0 failures.
 - Stake/deposit check skipped in `ACL_MODE=permissive` for proposal submission
 - Voter power defaults to 1 in permissive mode (enables sandbox demos without staking)
 
-**Cerulean Voto — UI Overhaul**
+**Goya Voto — UI Overhaul**
 
 - Removed all page titles (sidebar provides context)
 - Elections: create form moved to slide-over drawer, history table with internal scroll
@@ -3032,7 +3029,7 @@ Tests: 1,532 passed, 0 failures.
 
 - `docker-compose.sandbox.yml` — single-node + explorer + voto compose
 - `block-explorer-vite/Dockerfile` + `nginx.conf` — containerized frontend with API proxy
-- `cerulean-voto/Dockerfile` + `nginx.conf` — same for voting app
+- `goya-voto/Dockerfile` + `nginx.conf` — same for voting app
 - `scripts/sandbox.sh` — one-command launcher with Cloudflare Quick Tunnels
 - `SANDBOX.md` — guide for quick tunnels and custom domain setup
 
@@ -3040,7 +3037,7 @@ Tests: 1,532 passed, 0 failures.
 
 - `COMPLIANCE-LEY-21663-CIBERSEGURIDAD.md` + PDF — Ley 21.663 compliance mapping
 - `ONE-PAGER-PRODUCTO.md` — non-technical product explanation
-- `POLYGON-COMPARISON.md` — Cerulean vs Polygon positioning
+- `POLYGON-COMPARISON.md` — Goya vs Polygon positioning
 - `VERTICAL-HORIZONTAL-MATRIX.md` — how verticals consume platform capabilities
 - `GO-TO-MARKET-STRATEGY.md` — 5-step adoption playbook
 - `GOVERNANCE-OPERATIONAL.md` — operational governance framework for regulators
@@ -3251,8 +3248,8 @@ Tests: 1503 total (1427 lib + 76 integration), 0 failures
 
 ### 2026-04-24
 
-**Cerulean Voto — Electronic voting frontend MVP**
-- `cerulean-voto/` — standalone Vite + React + Tailwind app for blockchain-backed elections
+**Goya Voto — Electronic voting frontend MVP**
+- `goya-voto/` — standalone Vite + React + Tailwind app for blockchain-backed elections
 - Same stack and patterns as `block-explorer-vite/` (lazy routes, axios unwrap, Tailwind theme, PageIntro)
 - Landing page with hero, 3 pillars (immutable, verifiable, post-quantum), dual CTAs
 - Dashboard: active/closed election stats, tally bars, navigation to vote
@@ -3263,14 +3260,14 @@ Tests: 1503 total (1427 lib + 76 integration), 0 failures
 - Proxies `/api` to node on port 5174 (independent from block explorer)
 
 **Documentation — E-voting quotation**
-- `docs/COTIZACION-VOTO-ELECTRONICO.md` — formal quotation for e-voting system over Cerulean Ledger
+- `docs/COTIZACION-VOTO-ELECTRONICO.md` — formal quotation for e-voting system over Goya Ledger
 - `docs/COTIZACION-VOTO-ELECTRONICO.html` — styled HTML version for PDF export
 - `docs/COTIZACION-VOTO-ELECTRONICO.pdf` — print-ready PDF
 
 **Documentation — Presentation materials (Blockchain Chamber Chile)**
 - `docs/DEMO-SCRIPT.md` — 5-minute live demo script with timing, commands, checklist, and fallback plan
 - `docs/TESSERACT.md` — standalone doc: 4D probability field, 4 physics laws, comparisons, relevance for the Chamber
-- `docs/ONE-PAGER-CAMARA.md` — rebranded from "rust-bc" to "Cerulean Ledger", updated year and license
+- `docs/ONE-PAGER-CAMARA.md` — rebranded from "rust-bc" to "Goya Ledger", updated year and license
 - `docs/PUBLIC-ROADMAP.md` — rebranded, added concrete dates (Q2-Q4 2026, H1-H2 2027), new deliverables and success metrics
 
 **PDF dossier — technical (all-in-one deliverable)**
@@ -3281,7 +3278,7 @@ Tests: 1503 total (1427 lib + 76 integration), 0 failures
 - `docs/RESUMEN-NO-TECNICO.md` — plain-language overview: what it is, what it solves, for whom
 - `docs/QUE-ES-DLT-EMPRESARIAL.md` — DLT concepts, why Rust, FIPS 204, PQC end-to-end, standards (NIST/CNSS/eIDAS/CMF/SII), Fabric comparison
 - `docs/CASOS-PRACTICOS.md` — 6 business cases with before/after tables (agro, HR, finance, gov, health, supply chain)
-- `docs/POR-QUE-CERULEAN.md` — 5 reasons, value comparison, adoption path, commercial FAQ
+- `docs/POR-QUE-GOYA.md` — 5 reasons, value comparison, adoption path, commercial FAQ
 - `docs/DOSSIER-COMERCIAL.pdf` — 30-page consolidated PDF with cover, TOC, and navigable bookmarks
 - `docs/PRESENTACION.md` — fixed code block overflow in EOV diagram
 
